@@ -87,7 +87,15 @@ type TimestampGroupID struct {
   The consumer reuses a result per blob, so that one metric losing points in one blob misses in that blob only.
   It resolves a handle per metric and blob for this, and does not need one ID for a whole set.
 - **A lookup on the blob that skips the handle.**
-  Resolving a handle on one blob costs tens of nanoseconds against a scan of 30 timestamps at about a microsecond.
+  On a day of the consumer's blobs (2880 blobs of 200 metrics and 30 points, each metric read through every blob),
+  resolving a handle takes about 31 ns per metric and blob, and walking its 30 timestamps about 69 ns more.
+  With the ID, the walk gives way to the call and a map lookup at about 17 ns:
+  48 ns where the scan takes 100, and the resolve is two thirds of what is left.
+  The figures are from `BenchmarkNumericMetric_TimestampGroup`,
+  in one binary on one machine (2026-11-29, Ryzen 9 9950X3D, Go 1.26.7),
+  and the walk keeps the largest gap, the first timestamp and the last, as the consumer's does;
+  anything more a reader does with each timestamp is not in them.
+  A lookup without the handle is not measured.
   Add it if a profile of the consumer shows the resolve.
 - **Text metrics.**
   Text blobs do not share timestamps.
@@ -112,6 +120,9 @@ In `blob/numeric_metric_test.go`, over a blob without tags and a blob with tags
 The tests compare IDs with `==`.
 `require.Equal` follows the pointer inside and would call two different groups with the same first timestamp equal.
 
+`BenchmarkNumericMetric_TimestampGroup` in `blob/numeric_metric_bench_test.go` times the resolve alone,
+the resolve with a walk of the timestamps, and the resolve with the ID and a map of results.
+
 ## Review
 
 The Codex review of the first draft (`tmp/timestamp-group-id_post_implementation_review_v1.md`, not committed)
@@ -122,3 +133,8 @@ The second review (`tmp/timestamp-group-id_post_implementation_review_v2.md`, no
 found the narrowed rule to hold and returned merge-clean.
 It named two gaps in the new tests, both closed since:
 the search results had no expected value of their own, and the walks ignored the index they were called with.
+
+Two performance reviews before the release (Codex and Gemini, `tmp/timestamp-group-id_perf_review_*.md`, not committed)
+found no cost in the call beyond a compare and no change to an existing path.
+Both found that the scan cost this document gave, about a microsecond, had no measurement behind it;
+the benchmark's figures replaced it.
