@@ -1153,6 +1153,132 @@ func BenchmarkNumericMetric_SetResolveUnnamed(b *testing.B) {
 	}
 }
 
+// timestampGaps is what a reader keeps of the timestamps of one metric in one blob:
+// the largest gap between two of them, and the first and the last, which the gaps to the neighbouring blobs need.
+type timestampGaps struct {
+	largest, first, last int64
+}
+
+// scanTimestampGaps walks the timestamps of h whose index lies in [start, end).
+func scanTimestampGaps(h *NumericMetric, start, end int) timestampGaps {
+	var g timestampGaps
+	seen := false
+	h.ForEachTimestampsRange(start, end, func(_ int, ts int64) bool {
+		if seen {
+			g.largest = max(g.largest, ts-g.last)
+		} else {
+			g.first, seen = ts, true
+		}
+		g.last = ts
+
+		return true
+	})
+
+	return g
+}
+
+// BenchmarkNumericMetric_TimestampGroup measures what TimestampGroup saves a reader that needs,
+// for every metric of every blob, a result that depends on the timestamps alone: here their largest gap.
+// The set is a day of the consumer's blobs:
+// 2880 blobs of 200 metrics started by name, 30 points each, every metric of a blob in one timestamp group.
+// A pass takes each metric in turn through every blob, the order the consumer reads in,
+// so each resolution reads a blob the one before it did not.
+// The resolve row times MetricByName alone.
+// The scan row adds a ForEachTimestampsRange over the 30 timestamps.
+// The group row adds TimestampGroup instead, and a lookup in a map keyed by the ID and the range,
+// which is sized for the blobs and emptied before each pass; it walks the timestamps on a miss, once per blob.
+// The map is a plain one, so a reader that shares it between goroutines pays more than this row.
+// ns/part is the time per metric and blob.
+func BenchmarkNumericMetric_TimestampGroup(b *testing.B) {
+	const blobCount, metrics, points = 2880, 200, 30
+	bs, err := DecodeBlobSet(consumerSetInputs(b, consumerSet{
+		blobs: blobCount, metrics: metrics, points: points, valEnc: format.TypeChimp, byName: true,
+	})...)
+	require.NoError(b, err)
+	blobs := bs.NumericBlobs()
+	require.Len(b, blobs, blobCount)
+	names := make([]string, metrics)
+	for m := range names {
+		names[m] = consumerSetName(m)
+	}
+	// Two metrics of one blob have one ID, or the group row would time a scan per metric.
+	h0, _ := blobs[0].MetricByName(names[0])
+	h1, _ := blobs[0].MetricByName(names[1])
+	id0, ok0 := h0.TimestampGroup()
+	id1, ok1 := h1.TimestampGroup()
+	require.True(b, ok0 && ok1 && id0 == id1)
+	perPart := func(b *testing.B) {
+		b.Helper()
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(metrics*blobCount), "ns/part")
+	}
+
+	b.Run("resolve", func(b *testing.B) {
+		var sink int
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, name := range names {
+				for i := range blobs {
+					h, _ := blobs[i].MetricByName(name)
+					sink += h.Len()
+				}
+			}
+		}
+		perPart(b)
+		if sink == 0 {
+			b.Fatal("no handle resolved")
+		}
+	})
+
+	b.Run("scan", func(b *testing.B) {
+		var sink int64
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, name := range names {
+				for i := range blobs {
+					h, _ := blobs[i].MetricByName(name)
+					sink += scanTimestampGaps(&h, 0, points).largest
+				}
+			}
+		}
+		perPart(b)
+		if sink == 0 {
+			b.Fatal("no gap found")
+		}
+	})
+
+	b.Run("group", func(b *testing.B) {
+		type window struct {
+			id         TimestampGroupID
+			start, end int
+		}
+		memo := make(map[window]timestampGaps, blobCount)
+		var sink int64
+		var scans int
+		b.ReportAllocs()
+		for b.Loop() {
+			clear(memo)
+			for _, name := range names {
+				for i := range blobs {
+					h, _ := blobs[i].MetricByName(name)
+					id, _ := h.TimestampGroup()
+					key := window{id: id, start: 0, end: points}
+					g, hit := memo[key]
+					if !hit {
+						g = scanTimestampGaps(&h, 0, points)
+						memo[key] = g
+						scans++
+					}
+					sink += g.largest
+				}
+			}
+		}
+		perPart(b)
+		if sink == 0 || scans != b.N*blobCount {
+			b.Fatalf("%d scans in %d passes over %d blobs", scans, b.N, blobCount)
+		}
+	})
+}
+
 // shift is the offset in microseconds of the timestamps of metric m, which decides the columns it shares.
 func (c consumerSet) shift(m int) int64 {
 	if c.sharing == consumerSetPairs {
