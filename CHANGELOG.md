@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.15.0] - 2026-11-15
+## [1.15.0] - 2026-11-29
 
 A way to tell which metrics of one blob read the same timestamps,
 with no change to the encoded bytes or to any existing API.
