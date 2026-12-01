@@ -362,16 +362,19 @@ and past a few hundred points there is little left to gain.
 A blob of one metric also stores its own timestamps, which a blob of many metrics can share (`WithSharedTimestamps`).
 
 A blob holds one metric of at most `MaxDataPoints` points:
-a few thousand with the default layout, and 2³²−1 with `blob.WithBlobLayoutV2`.
+a few thousand with the default layout, and 2³²−1 with `blob.WithBlobLayoutV2` (2³¹−1 on a 32-bit platform).
 An extraction that would exceed the limit returns an error and does not split the blob on its own.
+One call also takes at most `math.MaxInt/16` points of the metric over the whole source, however they are divided,
+which only a 32-bit platform can reach.
 
 **Copied columns.**
 An output blob that is exactly one source blob's points, in the encodings and byte order that blob has,
 is written from the source's columns as they are, with no point encoded.
 `blob.ExtractPerSourceBlob` gives every output blob such boundaries,
-so over a set of one encoding and byte order it copies every blob, which makes it the fast way to split a set by metric.
+which makes it the fast way to split a set of one encoding and byte order by metric.
 A blob of the set that is encoded otherwise than the output is encoded again.
 Changing the compression or the layout keeps the copy; changing an encoding or the byte order encodes instead.
+The copy is an optimization and not a promise: a blob it cannot write is encoded, and the output reads the same.
 Either way the columns are checked first, as `Verify` checks them, so a damaged source returns an error.
 
 `NumericBlob.ExtractMetric` and `ExtractMetricByName` do the same for one metric of one blob.
