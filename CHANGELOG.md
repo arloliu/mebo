@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`BlobSet.ExtractNumericMetric` writes one numeric metric of a set as blobs that hold that metric alone.**
+  It serves laying stored data out again, such as blobs of 30 points into blobs of 200.
+  The caller gives the point count of an output blob,
+  or asks for the source's own boundaries (`ExtractPerSourceBlob`) or for one blob (`ExtractSingleBlob`).
+  `ExtractNumericMetricByName` takes a name,
+  and `NumericBlob.ExtractMetric` and `ExtractMetricByName` do the same for one metric of one blob.
+  - The output is encoded blobs, which `DecodeBlobSet` reads back in any order,
+    with the timestamps, values and tags the set had for the metric, nothing sorted or removed.
+  - Each output blob takes its settings from the earliest blob with points of the metric:
+    encodings, compression, byte order and layout.
+    `WithExtractEncoderOptions` changes them.
+    Tags cannot be turned off over data that has them, and a metric name the set knows is kept.
+  - Each output blob takes the first timestamp of its points as its start time, read as Unix microseconds;
+    `WithExtractStartTime` gives the conversion for another unit.
+    The start times strictly increase:
+    a blob whose first timestamp is not later than the blob before it starts one microsecond after that blob.
+  - The metric's columns are checked as `Verify` checks them, so a damaged source returns an error and no blobs.
+  - An output blob that is exactly one source blob's points, in that blob's encodings and byte order,
+    is written from the source's columns without encoding a point.
+    `ExtractPerSourceBlob` gives every output blob such boundaries.
+    Such a blob keeps the tag column of a source blob that has tags, also when the metric's own tags are all empty.
+  - `errs.ErrMetricNotFound` and `errs.ErrInvalidExtractOption` are new.
+
 ## [1.15.0] - 2026-11-29
 
 A way to tell which metrics of one blob read the same timestamps,

@@ -385,6 +385,19 @@ The additions are purely additive; no existing signature changed.
   for a handle without points, and for a group that does not hold exactly the metric's points.
   An ID keeps its group's decoded timestamps in memory while it is held.
 
+## Additions (v1.16.0)
+
+The additions are purely additive; no existing signature changed.
+
+- **`BlobSet.ExtractNumericMetric`, `BlobSet.ExtractNumericMetricByName`, `NumericBlob.ExtractMetric`
+  and `NumericBlob.ExtractMetricByName`** write one numeric metric as encoded blobs that hold that metric alone,
+  divided by a point count, by the source's blobs (`ExtractPerSourceBlob`) or into one blob (`ExtractSingleBlob`).
+  The output, decoded and built into a set in any order, reads the points the source reads for the metric.
+- **`ExtractOption`** with **`WithExtractEncoderOptions`**, **`WithExtractTextEncoderOptions`**
+  and **`WithExtractStartTime`** configures an extraction.
+  The numeric methods reject text encoder options.
+- **`errs.ErrMetricNotFound`** and **`errs.ErrInvalidExtractOption`** are the two errors an extraction adds.
+
 ## Go Version Compatibility
 
 ### Minimum Go Version

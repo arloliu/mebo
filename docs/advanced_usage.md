@@ -9,6 +9,7 @@ This document covers advanced features of Mebo beyond the basic encode/decode wo
 - [Callback Iteration with ForEach](#callback-iteration-with-foreach)
 - [BlobSet: Multi-Blob Queries](#blobset-multi-blob-queries)
 - [BlobSet: Materialized Random Access](#blobset-materialized-random-access)
+- [Extracting One Metric into Its Own Blobs](#extracting-one-metric-into-its-own-blobs)
 - [Tags](#tags)
 - [Custom Hash IDs](#custom-hash-ids)
 
@@ -302,6 +303,78 @@ matTxt := blobSet.MaterializeText()
   use `NumericBlobSet.All()`/`TextBlobSet.All()` or `BlobSet.AllNumerics()`/`BlobSet.AllTexts()` instead.
 - Memory is constrained (~16 bytes × total data points).
 - Only a handful of data points need to be accessed.
+
+---
+
+## Extracting One Metric into Its Own Blobs
+
+`ExtractNumericMetric` takes one metric out of a set that holds many and writes it as blobs that hold that metric alone.
+It serves laying stored data out again: many small blobs into fewer large ones, or one blob per metric.
+
+```go
+set, err := blob.DecodeBlobSet(stored...)
+if err != nil {
+    return err
+}
+
+// 200 points per output blob; the last one holds what remains.
+out, err := set.ExtractNumericMetricByName("cpu.usage", 200)
+if err != nil {
+    return err
+}
+for _, data := range out {
+    store.Put("cpu.usage", data)
+}
+
+// The output is ordinary blobs, and reads back in any order.
+back, err := blob.DecodeBlobSet(out...)
+```
+
+The second argument divides the points:
+
+| `pointsPerBlob` | Output |
+|---|---|
+| `N > 0` | Blobs of exactly N points, the last one what remains |
+| `blob.ExtractPerSourceBlob` | One blob for each blob of the set that has points of the metric |
+| `blob.ExtractSingleBlob` | One blob |
+
+What the output keeps:
+
+- **The points.**
+  The timestamps, values and tags come back in the order the set reads them, nothing sorted or removed.
+- **The settings.**
+  Encodings, compression, byte order and layout are those of the earliest blob with points of the metric.
+  `blob.WithExtractEncoderOptions` changes them, for example to switch the value encoding while laying data out again.
+  Tags cannot be turned off over data that has them.
+- **The name.**
+  When any blob of the set holds the metric with a names payload, every output blob carries the name.
+
+Each output blob takes the first timestamp of its points as its start time, read as Unix microseconds.
+Pass `blob.WithExtractStartTime(time.UnixMilli)`, or the conversion that fits, when the timestamps are in another unit.
+The start times strictly increase, which is what lets a set read the blobs back in order however they are stored:
+where timestamps repeat or go back, a blob's start time is one microsecond past the blob before it.
+
+**Choosing the point count.**
+A blob carries about 64 bytes that do not depend on how many points it holds: its header, its index entry,
+and a first timestamp and value stored in full.
+Spread over 30 points that is about 2 bytes per point, over 200 points about a third of a byte,
+and past a few hundred points there is little left to gain.
+A blob of one metric also stores its own timestamps, which a blob of many metrics can share (`WithSharedTimestamps`).
+
+A blob holds one metric of at most `MaxDataPoints` points:
+a few thousand with the default layout, and 2³²−1 with `blob.WithBlobLayoutV2`.
+An extraction that would exceed the limit returns an error and does not split the blob on its own.
+
+**Copied columns.**
+An output blob that is exactly one source blob's points, in the encodings and byte order that blob has,
+is written from the source's columns as they are, with no point encoded.
+`blob.ExtractPerSourceBlob` gives every output blob such boundaries,
+so over a set of one encoding and byte order it copies every blob, which makes it the fast way to split a set by metric.
+A blob of the set that is encoded otherwise than the output is encoded again.
+Changing the compression or the layout keeps the copy; changing an encoding or the byte order encodes instead.
+Either way the columns are checked first, as `Verify` checks them, so a damaged source returns an error.
+
+`NumericBlob.ExtractMetric` and `ExtractMetricByName` do the same for one metric of one blob.
 
 ---
 
