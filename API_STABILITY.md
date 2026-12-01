@@ -393,9 +393,11 @@ The additions are purely additive; no existing signature changed.
   and `NumericBlob.ExtractMetricByName`** write one numeric metric as encoded blobs that hold that metric alone,
   divided by a point count, by the source's blobs (`ExtractPerSourceBlob`) or into one blob (`ExtractSingleBlob`).
   The output, decoded and built into a set in any order, reads the points the source reads for the metric.
+- **`BlobSet.ExtractTextMetric`, `BlobSet.ExtractTextMetricByName`, `TextBlob.ExtractMetric`
+  and `TextBlob.ExtractMetricByName`** do the same for a text metric.
 - **`ExtractOption`** with **`WithExtractEncoderOptions`**, **`WithExtractTextEncoderOptions`**
   and **`WithExtractStartTime`** configures an extraction.
-  The numeric methods reject text encoder options.
+  The numeric methods reject text encoder options, and the text methods numeric ones.
 - **`errs.ErrMetricNotFound`** and **`errs.ErrInvalidExtractOption`** are the two errors an extraction adds.
 
 ## Go Version Compatibility

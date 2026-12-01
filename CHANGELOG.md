@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ExtractPerSourceBlob` gives every output blob such boundaries.
     Such a blob keeps the tag column of a source blob that has tags, also when the metric's own tags are all empty.
   - `errs.ErrMetricNotFound` and `errs.ErrInvalidExtractOption` are new.
+- **`BlobSet.ExtractTextMetric` does the same for a text metric,**
+  with `ExtractTextMetricByName`, `TextBlob.ExtractMetric` and `ExtractMetricByName`,
+  and `WithExtractTextEncoderOptions` for the text encoder's options.
+  - A text blob holds at most 65535 points of one metric, so one output blob does too.
+  - An output blob has tags when a source blob it was built from has them, and keeps them when they are all empty.
+  - An output blob started by name carries the name unless the caller passes `WithoutMetricNames`.
+  - A blob's first delta timestamp is the difference from its start time,
+    so a blob copied from the source's records has that one timestamp written again.
 
 ## [1.15.0] - 2026-11-29
 

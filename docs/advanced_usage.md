@@ -376,6 +376,21 @@ Either way the columns are checked first, as `Verify` checks them, so a damaged 
 
 `NumericBlob.ExtractMetric` and `ExtractMetricByName` do the same for one metric of one blob.
 
+**Text metrics.**
+`ExtractTextMetric` and `ExtractTextMetricByName` do the same for a text metric,
+and `TextBlob.ExtractMetric` and `ExtractMetricByName` for one metric of one text blob.
+`blob.WithExtractTextEncoderOptions` carries the text encoder options.
+Three things differ:
+
+- a text blob holds at most 65535 points of one metric, whatever its settings;
+- an output blob built from a blob with tags keeps its tags, also when they are all empty;
+- an output blob started by name carries the name, as the text encoder writes one by default,
+  also when the source stored the name's hash alone.
+  Pass `blob.WithoutMetricNames()` to leave it out.
+
+A text blob compresses its data with Zstd by default.
+Over small blobs, compressing each output blob is most of the time an extraction takes, copied or not.
+
 ---
 
 ## Tags
