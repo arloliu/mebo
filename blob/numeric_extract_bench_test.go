@@ -1,7 +1,6 @@
 package blob
 
 import (
-	"fmt"
 	"math"
 	"math/rand"
 	"testing"
@@ -51,40 +50,50 @@ func extractBenchSet(b *testing.B, blobs int, valEnc format.EncodingType) BlobSe
 	return bs
 }
 
-// BenchmarkExtractNumericMetric times the extraction of one metric from 96 blobs of 30 points in each mode,
-// and reports the time per point and the size per point of what it writes.
-func BenchmarkExtractNumericMetric(b *testing.B) {
-	const blobs, points = 96, 30
+// benchExtractModes times extract in each mode over a source of total points,
+// and reports the time per point, the size per point and the number of blobs of what it writes.
+// Per source blob every output blob is a copy; the encode variant writes the same blobs with the encoder.
+func benchExtractModes(b *testing.B, total int, extract func(pointsPerBlob int, opts ...ExtractOption) ([][]byte, error)) {
 	modes := []struct {
 		name          string
 		pointsPerBlob int
+		opts          []ExtractOption
 	}{
-		{"points=200", 200},
-		{"per-source", ExtractPerSourceBlob},
-		{"single", ExtractSingleBlob},
+		{"points=200", 200, nil},
+		{"per-source", ExtractPerSourceBlob, nil},
+		{"per-source-encode", ExtractPerSourceBlob, []ExtractOption{extractEncodeOnly()}},
+		{"single", ExtractSingleBlob, nil},
 	}
+	for _, mode := range modes {
+		b.Run(mode.name, func(b *testing.B) {
+			var out [][]byte
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err = extract(mode.pointsPerBlob, mode.opts...)
+			}
+			require.NoError(b, err)
 
+			size := 0
+			for _, data := range out {
+				size += len(data)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(total), "ns/pt")
+			b.ReportMetric(float64(size)/float64(total), "B/pt")
+			b.ReportMetric(float64(len(out)), "blobs")
+		})
+	}
+}
+
+// BenchmarkExtractNumericMetric times the extraction of one metric from 96 blobs of 30 points in each mode.
+func BenchmarkExtractNumericMetric(b *testing.B) {
+	const blobs, points = 96, 30
 	for _, valEnc := range []format.EncodingType{format.TypeGorilla, format.TypeChimp, format.TypeALP} {
 		bs := extractBenchSet(b, blobs, valEnc)
-		for _, mode := range modes {
-			b.Run(fmt.Sprintf("%s/%s", valEnc, mode.name), func(b *testing.B) {
-				var out [][]byte
-				var err error
-				b.ReportAllocs()
-				for b.Loop() {
-					out, err = bs.ExtractNumericMetric(2, mode.pointsPerBlob)
-				}
-				require.NoError(b, err)
-
-				size := 0
-				for _, data := range out {
-					size += len(data)
-				}
-				const total = blobs * points
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/total, "ns/pt")
-				b.ReportMetric(float64(size)/total, "B/pt")
-				b.ReportMetric(float64(len(out)), "blobs")
+		b.Run(valEnc.String(), func(b *testing.B) {
+			benchExtractModes(b, blobs*points, func(pointsPerBlob int, opts ...ExtractOption) ([][]byte, error) {
+				return bs.ExtractNumericMetric(2, pointsPerBlob, opts...)
 			})
-		}
+		})
 	}
 }

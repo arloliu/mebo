@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/arloliu/mebo/compress"
 	"github.com/arloliu/mebo/errs"
 	"github.com/arloliu/mebo/format"
 	"github.com/arloliu/mebo/internal/hash"
@@ -62,16 +62,6 @@ func extractSourcePoints(t *testing.T, bs BlobSet, read extractRead) []extractPo
 	return extractPoints(&h)
 }
 
-func extractDecode(tb testing.TB, data []byte) NumericBlob {
-	tb.Helper()
-	dec, err := NewNumericDecoder(data)
-	require.NoError(tb, err)
-	blob, err := dec.Decode()
-	require.NoError(tb, err)
-
-	return blob
-}
-
 func extractHeader(t *testing.T, data []byte) section.NumericHeader {
 	t.Helper()
 	header, err := section.ParseNumericHeader(data[:section.HeaderSize])
@@ -110,7 +100,7 @@ func requireExtractReadsBack(t *testing.T, out [][]byte, want []extractPoint, re
 	total := 0
 	for i, data := range out {
 		require.NoError(t, Verify(data), "output blob %d", i)
-		blobs[i] = extractDecode(t, data)
+		blobs[i] = decodeSetTestMember(t, data)
 		require.Equal(t, 1, blobs[i].MetricCount(), "output blob %d", i)
 		total += blobs[i].index.sorted[0].Count
 		if i > 0 {
@@ -149,7 +139,7 @@ func requireExtractReadsBack(t *testing.T, out [][]byte, want []extractPoint, re
 // tags, names, shared timestamps, payload compression and the ALP and DeltaPacked widths.
 func TestExtractNumeric_SeedBlobs(t *testing.T) {
 	for i, data := range numericFuzzSeeds(t) {
-		blob := extractDecode(t, data)
+		blob := decodeSetTestMember(t, data)
 		bs := NewBlobSet([]NumericBlob{blob}, nil)
 		ids := blob.MetricIDs()
 		names := blob.MetricNames()
@@ -408,6 +398,15 @@ func TestExtractNumeric_Settings(t *testing.T) {
 				}})
 				out, err := src.ExtractNumericMetric(1, 8)
 				require.NoError(t, err)
+				// The same compression copied from the source, and reached by option from an uncompressed source.
+				out = append(out, requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+					return src.ExtractNumericMetric(1, ExtractPerSourceBlob, opts...)
+				})...)
+				plain := extractTestSet(t, []extractTestMember{{metrics: []handleTestMetric{metric(0)}}})
+				out = append(out, requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+					return plain.ExtractNumericMetric(1, ExtractSingleBlob, append(opts, WithExtractEncoderOptions(
+						WithTimestampCompression(tsComp), WithValueCompression(valComp)))...)
+				})...)
 				for _, data := range out {
 					flag := extractHeader(t, data).Flag
 					require.Equal(t, tsComp, flag.TimestampCompression())
@@ -483,7 +482,7 @@ func TestExtractNumeric_EncodingMatrix(t *testing.T) {
 	}{
 		{name: "v1", extracts: []int{17, ExtractPerSourceBlob, ExtractSingleBlob}},
 		{name: "v2", opts: []NumericEncoderOption{WithBlobLayoutV2()}, v2: true, extracts: []int{17, ExtractPerSourceBlob, ExtractSingleBlob}},
-		{name: "v2 extended", opts: []NumericEncoderOption{WithBlobLayoutV2()}, v2: true, ext: true, filler: 8200, extracts: []int{17, ExtractSingleBlob}},
+		{name: "v2 extended", opts: []NumericEncoderOption{WithBlobLayoutV2()}, v2: true, ext: true, filler: 8200, extracts: []int{17, ExtractPerSourceBlob, ExtractSingleBlob}},
 	}
 	byteOrders := map[string]NumericEncoderOption{"little": WithLittleEndian(), "big": WithBigEndian()}
 
@@ -518,8 +517,14 @@ func TestExtractNumeric_EncodingMatrix(t *testing.T) {
 						for _, id := range []uint64{5, 6} {
 							want := extractSourcePoints(t, bs, extractReadID(id))
 							for _, pointsPerBlob := range layout.extracts {
-								out, err := bs.ExtractNumericMetric(id, pointsPerBlob)
-								require.NoError(t, err)
+								// Per source blob each of the two members is copied, from behind the filler where there is one.
+								wantCopied := 0
+								if pointsPerBlob == ExtractPerSourceBlob {
+									wantCopied = 2
+								}
+								out := requireCopyEqualsEncode(t, wantCopied, func(opts ...ExtractOption) ([][]byte, error) {
+									return bs.ExtractNumericMetric(id, pointsPerBlob, opts...)
+								})
 								requireExtractReadsBack(t, out, want, extractReadID(id))
 								for _, data := range out {
 									flag := extractHeader(t, data).Flag
@@ -560,12 +565,15 @@ func TestExtractNumeric_Tags(t *testing.T) {
 		members []extractTestMember
 		tagged  bool // some member has tags, so they cannot be turned off
 		outTags bool // some output blob keeps a tag column
+		// The metric's tags are all empty in blobs that have tags:
+		// an encoded output blob drops the column, and one copied from such a blob keeps it.
+		allEmpty bool
 	}{
 		{name: "every member", members: []extractTestMember{member(0, true, false), member(1, true, false)}, tagged: true, outTags: true},
 		{name: "no member", members: []extractTestMember{member(0, false, false), member(1, false, false)}},
 		{name: "the base without them", members: []extractTestMember{member(0, false, false), member(1, true, false)}, tagged: true, outTags: true},
 		{name: "the base alone", members: []extractTestMember{member(0, true, false), member(1, false, false), member(2, false, false)}, tagged: true, outTags: true},
-		{name: "all empty beside a tagged metric", members: []extractTestMember{member(0, true, true), member(1, true, true)}, tagged: true},
+		{name: "all empty beside a tagged metric", members: []extractTestMember{member(0, true, true), member(1, true, true)}, tagged: true, allEmpty: true},
 	}
 
 	for _, tt := range tests {
@@ -576,10 +584,18 @@ func TestExtractNumeric_Tags(t *testing.T) {
 			// 30 points make the second output blob span two members.
 			for _, pointsPerBlob := range []int{30, 7, ExtractPerSourceBlob, ExtractSingleBlob} {
 				for name, opts := range map[string][]ExtractOption{"no option": nil, "off then on": {off, on}, "on": {on}} {
-					out, err := bs.ExtractNumericMetric(1, pointsPerBlob, opts...)
+					copied := 0
+					out, err := bs.ExtractNumericMetric(1, pointsPerBlob, append(opts, extractCountCopies(&copied))...)
 					require.NoError(t, err, name)
 					decoded := requireExtractReadsBack(t, out, want, extractReadID(1))
-					require.Equal(t, tt.outTags, slices.ContainsFunc(decoded, func(o NumericBlob) bool { return o.HasTag() }), name)
+					wantTags := tt.outTags || (tt.allEmpty && copied > 0)
+					require.Equal(t, wantTags, slices.ContainsFunc(decoded, func(o NumericBlob) bool { return o.HasTag() }), name)
+					if !tt.allEmpty {
+						// A copied member, tagged or not, is the blob the encoder writes.
+						requireCopyEqualsEncode(t, copied, func(more ...ExtractOption) ([][]byte, error) {
+							return bs.ExtractNumericMetric(1, pointsPerBlob, append(more, opts...)...)
+						})
+					}
 				}
 
 				for name, opts := range map[string][]ExtractOption{"off": {off}, "on then off": {on, off}} {
@@ -601,8 +617,8 @@ func TestExtractNumeric_Tags(t *testing.T) {
 		bs := extractTestSet(t, []extractTestMember{member(0, false, false), member(1, true, false)})
 		out, err := bs.ExtractNumericMetric(1, ExtractPerSourceBlob)
 		require.NoError(t, err)
-		require.False(t, extractDecode(t, out[0]).HasTag())
-		require.True(t, extractDecode(t, out[1]).HasTag())
+		require.False(t, decodeSetTestMember(t, out[0]).HasTag())
+		require.True(t, decodeSetTestMember(t, out[1]).HasTag())
 	})
 }
 
@@ -731,7 +747,7 @@ func TestExtractNumeric_Identity(t *testing.T) {
 
 	t.Run("one blob where two names share an ID", func(t *testing.T) {
 		for _, opts := range [][]NumericEncoderOption{nil, {WithBlobLayoutV2()}} {
-			blob := extractDecode(t, encodeCollisionNumeric(t, opts...))
+			blob := decodeSetTestMember(t, encodeCollisionNumeric(t, opts...))
 			bs := NewBlobSet([]NumericBlob{blob}, nil)
 
 			wantA := extractSourcePoints(t, bs, extractReadID(cnH))
@@ -994,10 +1010,15 @@ func TestExtractNumeric_Errors(t *testing.T) {
 				bs := NewBlobSet(blobs, nil)
 
 				for _, pointsPerBlob := range []int{25, ExtractPerSourceBlob, ExtractSingleBlob} {
-					out, err := bs.ExtractNumericMetric(1, pointsPerBlob)
+					copied := 0
+					out, err := bs.ExtractNumericMetric(1, pointsPerBlob, extractCountCopies(&copied))
 					require.ErrorIs(t, err, errs.ErrInvalidNumOfDataPoints, "%s column of member %d", column, member)
 					require.ErrorContains(t, err, column+" column")
 					require.Nil(t, out)
+					require.Zero(t, copied, "a column is checked before it is copied")
+
+					_, encodeErr := bs.ExtractNumericMetric(1, pointsPerBlob, extractEncodeOnly())
+					require.EqualError(t, err, encodeErr.Error(), "both ways of writing give the same error")
 				}
 
 				// The damage is in metric 1 alone: metric 2 of the same blobs is extracted.
@@ -1182,10 +1203,17 @@ func TestExtractNumeric_Ownership(t *testing.T) {
 			require.NoError(t, err)
 			want := extractSourcePoints(t, NewBlobSet([]NumericBlob{blob}, nil), extractReadName("cpu.usage"))
 
+			// Three encoded blobs, then the whole metric copied from the source's columns.
 			out, err := blob.ExtractMetricByName("cpu.usage", 25)
 			require.NoError(t, err)
+			copied := 0
+			whole, err := blob.ExtractMetricByName("cpu.usage", ExtractSingleBlob, extractCountCopies(&copied))
+			require.NoError(t, err)
+			require.Equal(t, 1, copied)
 			require.Equal(t, pristine, data, "the source is not written to")
 			requireExtractReadsBack(t, out, want, extractReadName("cpu.usage"))
+			requireExtractReadsBack(t, whole, want, extractReadName("cpu.usage"))
+			wholeKept := slices.Clone(whole[0])
 
 			// Writing to an output blob changes neither the source, which is still read, nor the other output blobs.
 			kept := make([][]byte, len(out))
@@ -1204,7 +1232,9 @@ func TestExtractNumeric_Ownership(t *testing.T) {
 				data[i] = 0xff
 			}
 			require.Equal(t, kept[1:], out[1:])
+			require.Equal(t, wholeKept, whole[0], "a copied blob owns its bytes")
 			requireExtractReadsBack(t, kept, want, extractReadName("cpu.usage"))
+			requireExtractReadsBack(t, whole, want, extractReadName("cpu.usage"))
 		})
 	}
 }
@@ -1220,29 +1250,259 @@ func TestExtractNumeric_Concurrent(t *testing.T) {
 		},
 		func() ([][]byte, error) { return bs.numericBlobs[0].ExtractMetricByName("both", 9) },
 	}
-	want := make([][][]byte, len(calls))
-	for i, call := range calls {
-		out, err := call()
-		require.NoError(t, err)
-		want[i] = out
+	requireExtractConcurrent(t, calls)
+}
+
+// requireCopyEqualsEncode extracts twice, once copying where the extraction can and once encoding everything,
+// and checks that the copy was taken for wantCopied output blobs and that both give the same bytes.
+// It returns the output of the first.
+func requireCopyEqualsEncode(t *testing.T, wantCopied int, extract func(opts ...ExtractOption) ([][]byte, error)) [][]byte {
+	t.Helper()
+	copied := 0
+	out, err := extract(extractCountCopies(&copied))
+	require.NoError(t, err)
+	require.Equal(t, wantCopied, copied, "output blobs copied")
+
+	encodedCopies := 0
+	encoded, err := extract(extractEncodeOnly(), extractCountCopies(&encodedCopies))
+	require.NoError(t, err)
+	require.Zero(t, encodedCopies)
+	require.Equal(t, encoded, out, "a copied blob is the bytes the encoder writes")
+
+	return out
+}
+
+// TestExtractNumeric_CopyEqualsEncode checks the column copy against the encoder over the decoder fuzz seeds,
+// which the current encoder wrote: one blob extracted whole is always a copy, and gives the encoder's bytes.
+func TestExtractNumeric_CopyEqualsEncode(t *testing.T) {
+	for i, data := range numericFuzzSeeds(t) {
+		blob := decodeSetTestMember(t, data)
+		ids := blob.MetricIDs()
+		for _, m := range []int{0, len(ids) / 2, len(ids) - 1} {
+			for _, pointsPerBlob := range []int{ExtractPerSourceBlob, ExtractSingleBlob, blob.Len(ids[m])} {
+				out := requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+					return blob.ExtractMetric(ids[m], pointsPerBlob, opts...)
+				})
+				require.Len(t, out, 1, "seed %d", i)
+			}
+		}
+	}
+}
+
+func TestExtractNumeric_CopyCondition(t *testing.T) {
+	// Four members of 20 points; "all" is in each of them.
+	bs, _ := handleTestSet(t, handleTestSetMembers(), true, WithTagsEnabled(true))
+	want := extractSourcePoints(t, bs, extractReadName("all"))
+	encoderOpts := func(opts ...NumericEncoderOption) []ExtractOption {
+		return []ExtractOption{WithExtractEncoderOptions(opts...)}
 	}
 
-	var wg sync.WaitGroup
-	got := make([][][][]byte, 8)
-	for g := range got {
-		got[g] = make([][][]byte, len(calls))
-		wg.Go(func() {
-			for i, call := range calls {
-				out, err := call()
-				if err == nil {
-					got[g][i] = out
-				}
+	tests := []struct {
+		name          string
+		pointsPerBlob int
+		opts          []ExtractOption
+		copied        int
+	}{
+		{name: "per source blob", pointsPerBlob: ExtractPerSourceBlob, copied: 4},
+		{name: "a count equal to every member's", pointsPerBlob: 20, copied: 4},
+		// 30, 30 and 20 points: the last output blob is the last member whole.
+		{name: "a count that meets one member's boundaries", pointsPerBlob: 30, copied: 1},
+		{name: "a count that cuts every member", pointsPerBlob: 7},
+		{name: "a count of two members", pointsPerBlob: 40},
+		{name: "one blob of four members", pointsPerBlob: ExtractSingleBlob},
+		{name: "another value encoding", pointsPerBlob: ExtractPerSourceBlob, opts: encoderOpts(WithValueEncoding(format.TypeChimp))},
+		{name: "another timestamp encoding", pointsPerBlob: ExtractPerSourceBlob, opts: encoderOpts(WithTimestampEncoding(format.TypeRaw))},
+		{name: "another byte order", pointsPerBlob: ExtractPerSourceBlob, opts: encoderOpts(WithBigEndian())},
+		{
+			name: "another compression", pointsPerBlob: ExtractPerSourceBlob, copied: 4,
+			opts: encoderOpts(WithTimestampCompression(format.CompressionS2), WithValueCompression(format.CompressionZstd)),
+		},
+		{name: "another layout", pointsPerBlob: ExtractPerSourceBlob, opts: encoderOpts(WithBlobLayoutV2()), copied: 4},
+		{name: "the encodings the source has", pointsPerBlob: ExtractPerSourceBlob, copied: 4, opts: encoderOpts(
+			WithTimestampEncoding(format.TypeDelta), WithValueEncoding(format.TypeGorilla), WithLittleEndian())},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := requireCopyEqualsEncode(t, tt.copied, func(opts ...ExtractOption) ([][]byte, error) {
+				return bs.ExtractNumericMetricByName("all", tt.pointsPerBlob, append(opts, tt.opts...)...)
+			})
+			requireExtractReadsBack(t, out, want, extractReadName("all"))
+		})
+	}
+
+	t.Run("a blob as long as a member that starts inside it", func(t *testing.T) {
+		// Members of 10, 20 and 20 points in blobs of 20: the second output blob has the second member's length,
+		// and starts ten points into it.
+		members := make([]extractTestMember, 3)
+		for k, points := range []int{10, 20, 20} {
+			m := extractTestMetric(1, "", k, 20)
+			m.ts, m.vals, m.tags = m.ts[:points], m.vals[:points], m.tags[:points]
+			members[k] = extractTestMember{metrics: []handleTestMetric{m}}
+		}
+		uneven := extractTestSet(t, members)
+		out := requireCopyEqualsEncode(t, 0, func(opts ...ExtractOption) ([][]byte, error) {
+			return uneven.ExtractNumericMetric(1, 20, opts...)
+		})
+		requireExtractReadsBack(t, out, extractSourcePoints(t, uneven, extractReadID(1)), extractReadID(1))
+	})
+
+	t.Run("each member by its own encoding", func(t *testing.T) {
+		// The output takes the first member's value encoding, so the members that have it are copied and the others encoded.
+		members := make([]extractTestMember, 4)
+		for k, valEnc := range []format.EncodingType{format.TypeChimp, format.TypeGorilla, format.TypeChimp, format.TypeALP} {
+			members[k] = extractTestMember{
+				metrics: []handleTestMetric{extractTestMetric(1, "", k, 20)},
+				opts:    []NumericEncoderOption{WithValueEncoding(valEnc)},
+			}
+		}
+		mixed := extractTestSet(t, members)
+		out := requireCopyEqualsEncode(t, 2, func(opts ...ExtractOption) ([][]byte, error) {
+			return mixed.ExtractNumericMetric(1, ExtractPerSourceBlob, opts...)
+		})
+		requireExtractReadsBack(t, out, extractSourcePoints(t, mixed, extractReadID(1)), extractReadID(1))
+	})
+}
+
+// TestExtractNumeric_CopyWritesTheEncodersBlob checks what the single-metric writer puts in the header and the index,
+// in each form the index takes, with and without names and tags.
+func TestExtractNumeric_CopyWritesTheEncodersBlob(t *testing.T) {
+	tests := []struct {
+		name     string
+		points   int
+		named    bool
+		opts     []NumericEncoderOption
+		v2, ext  bool
+		entryLen int
+	}{
+		{name: "v1", points: 50, entryLen: 16},
+		{name: "v1 with names and tags", points: 50, named: true, opts: []NumericEncoderOption{WithTagsEnabled(true)}, entryLen: 16},
+		{name: "v2", points: 50, opts: []NumericEncoderOption{WithBlobLayoutV2(), WithBigEndian()}, v2: true, entryLen: 16},
+		{
+			// 72,000 bytes of raw values: a column longer than a compact entry's offsets reach needs no extended entry,
+			// because the one entry sits at offset zero.
+			name: "v2 with a long column", points: 9000, named: true, v2: true, entryLen: 16,
+			opts: []NumericEncoderOption{WithBlobLayoutV2(), WithValueEncoding(format.TypeRaw), WithTagsEnabled(true)},
+		},
+		{
+			name: "v2 with more points than a compact entry counts", points: math.MaxUint16 + 1, v2: true, ext: true, entryLen: 32,
+			opts: []NumericEncoderOption{WithBlobLayoutV2(), WithValueEncoding(format.TypeRaw)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metric := extractTestMetric(3, "cpu.usage", 0, tt.points)
+			bs := extractTestSet(t, []extractTestMember{{metrics: []handleTestMetric{metric}, names: tt.named, opts: tt.opts}})
+			source := bs.numericBlobs[0]
+			id := source.MetricIDs()[0]
+
+			out := requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+				return bs.ExtractNumericMetric(id, ExtractPerSourceBlob, opts...)
+			})
+			requireExtractReadsBack(t, out, extractSourcePoints(t, bs, extractReadID(id)), extractReadID(id))
+
+			data := out[0]
+			header := extractHeader(t, data)
+			require.Equal(t, uint32(1), header.MetricCount)
+			require.Equal(t, tt.v2, header.Flag.IsV2())
+			require.Equal(t, tt.ext, header.Flag.IsV2Ext())
+			require.False(t, header.Flag.HasSharedTimestamps())
+			require.Equal(t, source.HasTag(), header.Flag.HasTag())
+			require.Equal(t, tt.named, header.Flag.HasMetricNames())
+			require.Equal(t, metric.ts[0], header.StartTime)
+
+			namesLen := int(header.IndexOffset) - section.HeaderSize
+			require.Equal(t, tt.named, namesLen > 0, "a names payload sits between the header and the index")
+			require.Equal(t, int(header.IndexOffset)+tt.entryLen, int(header.TimestampPayloadOffset), "one index entry")
+			require.LessOrEqual(t, header.TimestampPayloadOffset, header.ValuePayloadOffset)
+			require.LessOrEqual(t, header.ValuePayloadOffset, header.TagPayloadOffset)
+			require.Equal(t, source.HasTag(), int(header.TagPayloadOffset) < len(data), "a tag payload ends the blob that has tags")
+
+			decoded := decodeSetTestMember(t, data)
+			entry := decoded.index.sorted[0]
+			require.Equal(t, id, entry.MetricID)
+			require.Equal(t, tt.points, entry.Count)
+			require.Zero(t, entry.TimestampOffset)
+			require.Zero(t, entry.ValueOffset)
+			require.Zero(t, entry.TagOffset)
+			if source.HasTag() {
+				// Tags are compressed with Zstd whatever the other payloads use.
+				codec, err := compress.GetCodec(format.CompressionZstd)
+				require.NoError(t, err)
+				tags, err := codec.Decompress(data[header.TagPayloadOffset:])
+				require.NoError(t, err)
+				require.Equal(t, decoded.tagPayload, tags)
 			}
 		})
 	}
-	wg.Wait()
+}
 
-	for g := range got {
-		require.Equal(t, want, got[g], "goroutine %d", g)
-	}
+func TestExtractNumeric_CopyEdges(t *testing.T) {
+	t.Run("a column the copy cannot write is encoded", func(t *testing.T) {
+		// A column's range may hold bytes past its last point.
+		// Here they make the range larger than a codec compresses, while the points encoded anew are a few bytes:
+		// the call succeeds, with that blob written by the encoder.
+		const tooLarge = 128<<20 + 1
+		toS2 := WithExtractEncoderOptions(WithTimestampCompression(format.CompressionS2))
+		for _, padded := range []int{0, 1} {
+			blobs := extractTestSet(t, []extractTestMember{
+				{metrics: []handleTestMetric{extractTestMetric(1, "", 0, 20)}},
+				{metrics: []handleTestMetric{extractTestMetric(1, "", 1, 20)}},
+			}).numericBlobs
+			column := make([]byte, tooLarge)
+			copy(column, blobs[padded].tsPayload)
+			blobs[padded].tsPayload = column
+			blobs[padded].index.sorted[0].TimestampLength = len(column)
+			require.NoError(t, blobs[padded].verify(), "the padded column still decodes to its points")
+			bs := NewBlobSet(blobs, nil)
+
+			out := requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+				return bs.ExtractNumericMetric(1, ExtractPerSourceBlob, append(opts, toS2)...)
+			})
+			requireExtractReadsBack(t, out, extractSourcePoints(t, bs, extractReadID(1)), extractReadID(1))
+		}
+	})
+
+	t.Run("an all-empty tag column is kept by the copy and dropped by the encoder", func(t *testing.T) {
+		metrics := handleTestMetrics(2, 40, handleTestAllUnique)
+		metrics[0].tags = make([]string, 40)
+		blob := handleTestBlob(t, metrics, false, WithTagsEnabled(true))
+		require.True(t, blob.HasTag(), "the other metric's tags keep the blob tagged")
+		want := extractSourcePoints(t, NewBlobSet([]NumericBlob{blob}, nil), extractReadID(1))
+
+		copied := 0
+		out, err := blob.ExtractMetric(1, ExtractSingleBlob, extractCountCopies(&copied))
+		require.NoError(t, err)
+		require.Equal(t, 1, copied)
+		require.True(t, requireExtractReadsBack(t, out, want, extractReadID(1))[0].HasTag())
+
+		encoded, err := blob.ExtractMetric(1, ExtractSingleBlob, extractEncodeOnly())
+		require.NoError(t, err)
+		require.False(t, requireExtractReadsBack(t, encoded, want, extractReadID(1))[0].HasTag())
+	})
+
+	t.Run("a metric that borrows its timestamps is copied with them", func(t *testing.T) {
+		blob := handleTestBlob(t, handleTestMetrics(3, 30, handleTestIdentical), false,
+			WithSharedTimestamps(), WithTimestampEncoding(format.TypeDeltaPacked))
+		require.NotNil(t, blob.sharedTs)
+		for _, id := range blob.MetricIDs() {
+			out := requireCopyEqualsEncode(t, 1, func(opts ...ExtractOption) ([][]byte, error) {
+				return blob.ExtractMetric(id, ExtractSingleBlob, opts...)
+			})
+			decoded := decodeSetTestMember(t, out[0])
+			require.Nil(t, decoded.sharedTs)
+			require.Len(t, slices.Collect(decoded.AllTimestamps(id)), 30, "the output decodes its own timestamps")
+		}
+	})
+
+	t.Run("a refused identity fails before a blob is copied", func(t *testing.T) {
+		blob := handleTestBlob(t, handleTestMetrics(1, 20, handleTestIdentical), false)
+		copied := 0
+		out, err := blob.ExtractMetric(1, ExtractSingleBlob,
+			WithExtractEncoderOptions(WithMetricNames()), extractCountCopies(&copied))
+		require.ErrorIs(t, err, errs.ErrMetricNamesUnavailable)
+		require.Nil(t, out)
+		require.Zero(t, copied)
+	})
 }

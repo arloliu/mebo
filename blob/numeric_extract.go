@@ -2,13 +2,13 @@ package blob
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/arloliu/mebo/errs"
 	ienc "github.com/arloliu/mebo/internal/encoding"
 	"github.com/arloliu/mebo/internal/hash"
-	"github.com/arloliu/mebo/internal/options"
 	"github.com/arloliu/mebo/section"
 )
 
@@ -42,15 +42,18 @@ type numericExtractColumns struct {
 	tags []string // nil when no member has tags; otherwise a member without them gives empty tags
 }
 
-// numericExtractSettings is what every output blob of one extraction is encoded with.
+// numericExtractSettings is what every output blob of one extraction is written with.
 type numericExtractSettings struct {
-	opts      []NumericEncoderOption // the source's settings, then the caller's
-	maxPoints int                    // the most points one metric of one blob may hold under opts
-	tags      bool                   // whether the output blobs are encoded with tags
+	opts []NumericEncoderOption // the source's settings, then the caller's
+	// probe is an encoder with those options and the metric started as every output blob starts it.
+	// A copied blob takes its header, byte order, codecs and metric ID from it.
+	probe *NumericEncoder
+	names []byte // the names payload of an output blob, nil when it carries none
 }
 
 // extractNumericMetric writes the metric r resolves in blobs as single-metric blobs.
-// It decodes every point and encodes each output blob with a new encoder.
+// It decodes every point, which checks the source's columns, and then writes each output blob:
+// by copying the columns of the source blob it coincides with, or by encoding its points with a new encoder.
 func extractNumericMetric(blobs []NumericBlob, r setEntryResolver, pointsPerBlob int, opts []ExtractOption) ([][]byte, error) {
 	cfg, err := newExtractConfig(opts)
 	if err != nil {
@@ -74,9 +77,9 @@ func extractNumericMetric(blobs []NumericBlob, r setEntryResolver, pointsPerBlob
 	if err != nil {
 		return nil, err
 	}
-	if largest := slices.Max(sizes); largest > set.maxPoints {
+	if largest, limit := slices.Max(sizes), set.probe.MaxDataPoints(); largest > limit {
 		return nil, fmt.Errorf("%w: an output blob of %d points exceeds the %d its settings allow",
-			errs.ErrInvalidNumOfDataPoints, largest, set.maxPoints)
+			errs.ErrInvalidNumOfDataPoints, largest, limit)
 	}
 
 	cols, err := src.decode()
@@ -84,7 +87,7 @@ func extractNumericMetric(blobs []NumericBlob, r setEntryResolver, pointsPerBlob
 		return nil, err
 	}
 
-	return src.encode(set, sizes, cols, &extractStartTimes{convert: cfg.startTime})
+	return src.write(cfg, &set, sizes, cols)
 }
 
 // resolveNumericExtractSource finds the metric in every blob, as the set's readers resolve it.
@@ -152,6 +155,9 @@ func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numer
 // Each output blob takes the blob's encodings, compression, byte order and layout,
 // and the first timestamp of its points as its start time (see WithExtractStartTime).
 //
+// With the blob's own encodings and byte order and all the metric's points in one output blob,
+// the columns are copied as they are, without encoding a point; see BlobSet.ExtractNumericMetric.
+//
 // An ID that two names of the blob share resolves to the first entry in index order, as Metric does.
 //
 // Parameters:
@@ -167,7 +173,8 @@ func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numer
 //     an output blob would hold more points than its settings allow (MaxDataPoints),
 //     or a column of the metric does not decode to its point count;
 //     errs.ErrInvalidExtractOption for a nil option, text encoder options, tags turned off over a blob with tags,
-//     or a start time the header cannot store; otherwise the encoder's error
+//     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
+//     A blob written from the source's columns is held to the size limits by its own size.
 //
 // Example:
 //
@@ -177,9 +184,7 @@ func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numer
 //	}
 //	store.Put(metricID, out[0])
 func (b NumericBlob) ExtractMetric(metricID uint64, pointsPerBlob int, opts ...ExtractOption) ([][]byte, error) {
-	blobs := [1]NumericBlob{b}
-
-	return extractNumericMetric(blobs[:], setEntryResolver{metricID: metricID}, pointsPerBlob, opts)
+	return extractNumericMetric([]NumericBlob{b}, setEntryResolver{metricID: metricID}, pointsPerBlob, opts)
 }
 
 // ExtractMetricByName writes the metric with the given name as blobs that hold that metric alone.
@@ -197,9 +202,7 @@ func (b NumericBlob) ExtractMetric(metricID uint64, pointsPerBlob int, opts ...E
 //   - [][]byte: The output blobs in the order of their points; nil on error
 //   - error: As ExtractMetric
 func (b NumericBlob) ExtractMetricByName(metricName string, pointsPerBlob int, opts ...ExtractOption) ([][]byte, error) {
-	blobs := [1]NumericBlob{b}
-
-	return extractNumericMetric(blobs[:], setEntryResolver{metricName: metricName, byName: true}, pointsPerBlob, opts)
+	return extractNumericMetric([]NumericBlob{b}, setEntryResolver{metricName: metricName, byName: true}, pointsPerBlob, opts)
 }
 
 // ExtractNumericMetric writes one numeric metric of the set as blobs that hold that metric alone,
@@ -216,6 +219,14 @@ func (b NumericBlob) ExtractMetricByName(metricName string, pointsPerBlob int, o
 // It has tags when any blob it was built from has them.
 // Its start time is the first timestamp of its points (see WithExtractStartTime),
 // moved one microsecond past the blob before it when it would not be later.
+//
+// An output blob that is exactly one blob's points of the metric, in the encodings and byte order that blob has,
+// is written from the blob's columns as they are, without encoding a point.
+// ExtractPerSourceBlob gives every output blob such boundaries,
+// so it copies each blob whose encodings and byte order are the output's.
+// The columns are checked first, as for any output blob.
+// Such a blob keeps the tag column of a source blob that has tags, also when the metric's own tags are all empty,
+// where an encoded blob leaves the column out; a reader gets the same points from either.
 //
 // The metric keeps the identity the set gives it:
 // when any blob of the set holds it with a names payload, every output blob is started by that name and carries it.
@@ -236,7 +247,9 @@ func (b NumericBlob) ExtractMetricByName(metricName string, pointsPerBlob int, o
 //     an output blob would hold more points than its settings allow (MaxDataPoints),
 //     or a column of the metric does not decode to its point count;
 //     errs.ErrInvalidExtractOption for a nil option, text encoder options, tags turned off over a blob with tags,
-//     or a start time the header cannot store; otherwise the encoder's error
+//     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
+//     A blob written from the source's columns is held to the size limits by its own size,
+//     so it can be written where the encoder's larger rendering of the same points would be refused.
 //
 // Example:
 //
@@ -358,22 +371,44 @@ func (src *numericExtractSource) settings(cfg *extractConfig) (numericExtractSet
 		opts = append(opts, WithMetricNames())
 	}
 
-	probe := NewNumericEncoderConfig(time.Time{})
-	if err := options.Apply(probe, opts...); err != nil {
+	probe, err := NewNumericEncoder(time.Time{}, opts...)
+	if err != nil {
 		return numericExtractSettings{}, err
 	}
+	// The probe encodes nothing: give back what its codecs took from the pools.
+	defer probe.tsEncoder.Finish()
+	defer probe.valEncoder.Finish()
+	defer probe.tagEncoder.Finish()
 
-	tags := probe.header.Flag.HasTag()
-	if src.tagged && !tags {
+	if src.tagged && !probe.header.Flag.HasTag() {
 		return numericExtractSettings{}, fmt.Errorf("%w: tags cannot be turned off, the source has them",
 			errs.ErrInvalidExtractOption)
 	}
 
-	return numericExtractSettings{
-		opts:      opts,
-		maxPoints: (&NumericEncoder{NumericEncoderConfig: probe}).MaxDataPoints(),
-		tags:      tags,
-	}, nil
+	// The probe starts the metric as every output blob will,
+	// so that a name, an ID or an option the encoder refuses fails the call whichever way the blobs are written.
+	if err := src.startMetric(probe, 1); err != nil {
+		return numericExtractSettings{}, err
+	}
+
+	set := numericExtractSettings{opts: opts, probe: probe}
+	if src.hasName && probe.namesPayloadRequired() {
+		set.names, err = ienc.EncodeMetricNames([]string{src.name}, probe.engine)
+		if err != nil {
+			return numericExtractSettings{}, fmt.Errorf("failed to encode metric names: %w", err)
+		}
+	}
+
+	return set, nil
+}
+
+// startMetric starts the metric on encoder with n points, by its name when the source knows one.
+func (src *numericExtractSource) startMetric(encoder *NumericEncoder, n int) error {
+	if src.hasName {
+		return encoder.StartMetricName(src.name, n)
+	}
+
+	return encoder.StartMetricID(src.id, n)
 }
 
 // decode returns every point of the metric, each member's columns checked as it is read.
@@ -402,26 +437,51 @@ func (src *numericExtractSource) decode() (numericExtractColumns, error) {
 	return cols, nil
 }
 
-// encode writes one blob for each of sizes, the point counts that divide the decoded columns in order.
-func (src *numericExtractSource) encode(
-	set numericExtractSettings, sizes []int, cols numericExtractColumns, starts *extractStartTimes,
+// write writes one blob for each of sizes, the point counts that divide the decoded columns in order.
+// A blob that is exactly one member's points, in the encodings and byte order that member has,
+// is written from the member's columns as they are; any other is encoded.
+//
+// The copy is a faster way to the blob the encoder writes, and never the reason a call fails:
+// a blob it cannot write is encoded, and the encoder's result, or its error, is the call's.
+// A column's range may hold bytes past the last point, which the copy would carry
+// and which can make a payload too large to compress where the encoded points are not.
+// The reverse is allowed: a copy that succeeds stands, also where this encoder would write the same points larger
+// and pass a size limit, because the limits are on the blob written.
+func (src *numericExtractSource) write(
+	cfg *extractConfig, set *numericExtractSettings, sizes []int, cols numericExtractColumns,
 ) ([][]byte, error) {
+	starts := extractStartTimes{convert: cfg.startTime}
 	out := make([][]byte, 0, len(sizes))
-	lo := 0
+	lo, member, memberLo := 0, 0, 0
 	for _, n := range sizes {
 		hi := lo + n
+		// Move to the member that holds the blob's first point.
+		for memberLo+src.counts[member] <= lo {
+			memberLo += src.counts[member]
+			member++
+		}
+
 		start, err := starts.next(cols.ts[lo])
 		if err != nil {
 			return nil, err
 		}
 
-		var blobTags []string
-		if cols.tags != nil && set.tags {
-			blobTags = cols.tags[lo:hi]
+		var data []byte
+		if !cfg.noCopy && memberLo == lo && src.counts[member] == n && set.copies(src.members[member].blob) {
+			// A copy that fails leaves data nil, for the encoder to write the blob.
+			if data, err = set.copyBlob(start, &src.members[member]); err == nil && cfg.copied != nil {
+				*cfg.copied++
+			}
 		}
-		data, err := src.encodeBlob(start, set.opts, cols.ts[lo:hi], cols.vals[lo:hi], blobTags)
-		if err != nil {
-			return nil, err
+		if data == nil {
+			var blobTags []string
+			if cols.tags != nil {
+				blobTags = cols.tags[lo:hi]
+			}
+			data, err = src.encodeBlob(start, set.opts, cols.ts[lo:hi], cols.vals[lo:hi], blobTags)
+			if err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, data)
 		lo = hi
@@ -439,12 +499,7 @@ func (src *numericExtractSource) encodeBlob(
 		return nil, err
 	}
 
-	if src.hasName {
-		err = encoder.StartMetricName(src.name, len(ts))
-	} else {
-		err = encoder.StartMetricID(src.id, len(ts))
-	}
-	if err != nil {
+	if err := src.startMetric(encoder, len(ts)); err != nil {
 		return nil, err
 	}
 
@@ -456,4 +511,102 @@ func (src *numericExtractSource) encodeBlob(
 	}
 
 	return encoder.Finish()
+}
+
+// copies reports whether a whole column of b can stand in an output blob as it is:
+// the output's timestamp encoding, value encoding and byte order are b's.
+// Compression and layout may differ, as both lie outside a column.
+func (set *numericExtractSettings) copies(b *NumericBlob) bool {
+	flag := set.probe.header.Flag
+
+	return flag.TimestampEncoding() == b.tsEncType &&
+		flag.ValueEncoding() == b.valEncType &&
+		flag.IsBigEndian() == b.IsBigEndian()
+}
+
+// copyBlob writes one output blob from the member's columns as the source blob holds them, without encoding a point.
+// The caller has decoded the columns, which checks them, and found copies true of the member's blob.
+//
+// The blob is laid out as the encoder lays out one metric:
+// header, names payload, one index entry at offset zero, then the timestamp, value and tag payloads.
+// It keeps the tag column of a blob that has tags, also when the metric's tags are all empty,
+// which the encoder would leave out: the bytes differ there and a reader gets the same.
+func (set *numericExtractSettings) copyBlob(start time.Time, m *numericExtractMember) ([]byte, error) {
+	b, probe, entry := m.blob, set.probe, &m.entry
+
+	tsRaw, tsOK := safeSlice(b.tsPayload, entry.TimestampOffset, entry.TimestampLength)
+	valRaw, valOK := safeSlice(b.valPayload, entry.ValueOffset, entry.ValueLength)
+	tagRaw, tagOK := []byte(nil), true
+	if b.HasTag() {
+		tagRaw, tagOK = safeSlice(b.tagPayload, entry.TagOffset, entry.TagLength)
+	}
+	if !tsOK || !valOK || !tagOK {
+		// A metric that shares its timestamps is read from the group, which leaves its own range unread until here.
+		return nil, errIncompleteColumn(entry.MetricID, "copied", 0, entry.Count)
+	}
+
+	header := *probe.header
+	header.StartTime = start.UnixMicro()
+	header.MetricCount = 1
+	header.Flag.WithoutTag()
+	if b.HasTag() {
+		header.Flag.WithTag()
+	}
+
+	// The one entry sits at offset zero, so only its count can ask for the extended form.
+	entrySize := section.NumericIndexEntrySize
+	if probe.layoutVersion >= 2 {
+		magic := uint16(section.MagicNumericV2Opt)
+		if entry.Count > math.MaxUint16 {
+			magic, entrySize = section.MagicNumericV2ExtOpt, section.NumericExtIndexEntrySize
+		}
+		header.Flag.Options = (header.Flag.Options &^ section.MagicNumberMask) | magic
+	}
+
+	tsPayload, err := probe.tsCodec.Compress(tsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compress timestamp payload: %w", err)
+	}
+	valPayload, err := probe.valCodec.Compress(valRaw)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compress value payload: %w", err)
+	}
+	var tagPayload []byte
+	if b.HasTag() {
+		tagPayload, err = probe.tagCodec.Compress(tagRaw)
+		if err != nil {
+			return nil, fmt.Errorf("failed to compress tag payload: %w", err)
+		}
+	}
+
+	blobSize, err := copiedBlobSize(section.HeaderSize, len(set.names), entrySize, len(tsPayload), len(valPayload), len(tagPayload))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(set.names) > 0 {
+		header.Flag.SetHasMetricNames(true)
+		header.IndexOffset = uint32(section.HeaderSize + len(set.names)) //nolint:gosec // copiedBlobSize above caps every offset at uint32
+	}
+	header.TimestampPayloadOffset = header.IndexOffset + uint32(entrySize)
+	header.ValuePayloadOffset = header.TimestampPayloadOffset + uint32(len(tsPayload)) //nolint:gosec // copiedBlobSize above caps every offset at uint32
+	header.TagPayloadOffset = header.ValuePayloadOffset + uint32(len(valPayload))      //nolint:gosec // copiedBlobSize above caps every offset at uint32
+
+	out := make([]byte, blobSize)
+	offset := copy(out, header.Bytes())
+	offset += copy(out[offset:], set.names)
+
+	written := section.NewNumericIndexEntry(probe.curMetricID, entry.Count)
+	if entrySize == section.NumericExtIndexEntrySize {
+		written.WriteToSlice32(out, offset, probe.engine)
+	} else {
+		written.WriteToSlice(out, offset, probe.engine)
+	}
+	offset += entrySize
+
+	offset += copy(out[offset:], tsPayload)
+	offset += copy(out[offset:], valPayload)
+	copy(out[offset:], tagPayload)
+
+	return out, nil
 }

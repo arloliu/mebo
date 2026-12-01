@@ -34,6 +34,11 @@ type extractConfig struct {
 	textOpts    []TextEncoderOption
 	// startTime turns the first timestamp of an output blob into the blob's start time; nil means time.UnixMicro.
 	startTime func(firstTimestamp int64) time.Time
+
+	// For tests, which no exported option sets:
+	// noCopy encodes every output blob, also where a column could be copied, and copied counts the blobs that were copied.
+	noCopy bool
+	copied *int
 }
 
 // extractStartTimes gives the output blobs of one extraction their start times, each later than the one before.
@@ -182,6 +187,22 @@ func extractChunkSizes(pointsPerBlob int, members []int, total int) ([]int, erro
 	}
 
 	return sizes, nil
+}
+
+// copiedBlobSize returns the size of a blob made of parts of the given lengths,
+// or errs.ErrBlobSizeExceedsLimit when the blob would not fit the header's uint32 offsets.
+// It adds in 64 bits: a source column may be as long as an int holds, so the sum can pass an int on a 32-bit platform.
+func copiedBlobSize(parts ...int) (int, error) {
+	var size uint64
+	for _, n := range parts {
+		size += uint64(n) //nolint:gosec // a length is not negative
+	}
+	if size > maxBlobBytes {
+		return 0, fmt.Errorf("%w: computed %d bytes", errs.ErrBlobSizeExceedsLimit, size)
+	}
+
+	// At most maxBlobBytes, which fits an int on every platform.
+	return int(size), nil
 }
 
 // next returns the start time of the output blob whose first timestamp is given.

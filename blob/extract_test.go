@@ -2,6 +2,7 @@ package blob
 
 import (
 	"math"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -12,6 +13,47 @@ import (
 	"github.com/arloliu/mebo/format"
 	"github.com/arloliu/mebo/internal/options"
 )
+
+// extractEncodeOnly makes an extraction encode every output blob, also where it could copy a column.
+func extractEncodeOnly() ExtractOption {
+	return options.NoError(func(cfg *extractConfig) { cfg.noCopy = true })
+}
+
+// extractCountCopies makes an extraction add the output blobs it copied to *n.
+func extractCountCopies(n *int) ExtractOption {
+	return options.NoError(func(cfg *extractConfig) { cfg.copied = n })
+}
+
+// requireExtractConcurrent runs every call from eight goroutines at once and requires each to return what it returns alone.
+func requireExtractConcurrent(t *testing.T, calls []func() ([][]byte, error)) {
+	t.Helper()
+
+	want := make([][][]byte, len(calls))
+	for i, call := range calls {
+		out, err := call()
+		require.NoError(t, err)
+		want[i] = out
+	}
+
+	var wg sync.WaitGroup
+	got := make([][][][]byte, 8)
+	for g := range got {
+		got[g] = make([][][]byte, len(calls))
+		wg.Go(func() {
+			for i, call := range calls {
+				out, err := call()
+				if err == nil {
+					got[g][i] = out
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	for g := range got {
+		require.Equal(t, want, got[g], "goroutine %d", g)
+	}
+}
 
 func TestExtractChunkSizes(t *testing.T) {
 	tests := []struct {
@@ -61,6 +103,29 @@ func TestExtractTotal(t *testing.T) {
 		total, err = extractTotal(members)
 		require.ErrorIs(t, err, errs.ErrInvalidNumOfDataPoints)
 		require.Zero(t, total)
+	}
+}
+
+// TestCopiedBlobSize checks the size of a copied blob at the limit of the header's offsets,
+// and with parts whose sum passes an int on a 32-bit platform: an error, which makes the extraction encode the blob.
+func TestCopiedBlobSize(t *testing.T) {
+	size, err := copiedBlobSize(32, 0, 16, 100, 800, 0)
+	require.NoError(t, err)
+	require.Equal(t, 948, size)
+
+	size, err = copiedBlobSize(32, 16, maxBlobBytes-48)
+	require.NoError(t, err)
+	require.Equal(t, maxBlobBytes, size)
+
+	for _, parts := range [][]int{
+		{32, 16, maxBlobBytes - 47},
+		{32, 1004, 16, maxBlobBytes - 512, 8},
+		{math.MaxInt, math.MaxInt, math.MaxInt},
+		{math.MaxInt, 1},
+	} {
+		size, err = copiedBlobSize(parts...)
+		require.ErrorIs(t, err, errs.ErrBlobSizeExceedsLimit, "%v", parts)
+		require.Zero(t, size)
 	}
 }
 
