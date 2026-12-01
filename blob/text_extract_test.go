@@ -698,6 +698,11 @@ func TestExtractText_Limits(t *testing.T) {
 		require.ErrorIs(t, err, errs.ErrInvalidNumOfDataPoints)
 		require.Nil(t, out)
 	}
+
+	// An option the call cannot follow is reported before the limit, as it is for a numeric metric.
+	out, err = bs.ExtractTextMetric(1, ExtractSingleBlob, WithExtractEncoderOptions(WithTagsEnabled(true)))
+	require.ErrorIs(t, err, errs.ErrInvalidExtractOption)
+	require.Nil(t, out)
 }
 
 func TestExtractText_Errors(t *testing.T) {

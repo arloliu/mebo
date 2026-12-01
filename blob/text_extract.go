@@ -70,14 +70,15 @@ func extractTextMetric(blobs []TextBlob, r setEntryResolver, pointsPerBlob int, 
 	if err != nil {
 		return nil, err
 	}
-	if largest := slices.Max(sizes); largest > math.MaxUint16 {
-		return nil, fmt.Errorf("%w: an output blob of %d points exceeds the %d a text blob holds of one metric",
-			errs.ErrInvalidNumOfDataPoints, largest, math.MaxUint16)
-	}
 
+	// The options are judged before the limit, as for a numeric metric, so that both kinds fail alike.
 	set, err := src.settings(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if largest := slices.Max(sizes); largest > math.MaxUint16 {
+		return nil, fmt.Errorf("%w: an output blob of %d points exceeds the %d a text blob holds of one metric",
+			errs.ErrInvalidNumOfDataPoints, largest, math.MaxUint16)
 	}
 
 	points, err := src.decode()
@@ -111,10 +112,11 @@ func resolveTextExtractSource(blobs []TextBlob, r setEntryResolver) (textExtract
 // The output is encoded blobs, which DecodeBlobSet reads back in any order:
 // the metric's timestamps, values and tags come back in the order the blob has them, nothing sorted or removed.
 // Each output blob takes the blob's timestamp encoding, data compression and byte order,
-// and the first timestamp of its points as its start time (see WithExtractStartTime).
+// and the first timestamp of its points as its start time (see WithExtractStartTime),
+// moved one microsecond past the blob before it when it would not be later.
 //
 // With the blob's own timestamp encoding and tag setting and all the metric's points in one output blob,
-// the metric's records are copied as they are; see BlobSet.ExtractTextMetric.
+// the metric's records are copied as they are where that is possible; see BlobSet.ExtractTextMetric.
 //
 // An ID that two names of the blob share resolves to the first entry in index order.
 //
@@ -128,10 +130,12 @@ func resolveTextExtractSource(blobs []TextBlob, r setEntryResolver) (textExtract
 //   - [][]byte: The output blobs in the order of their points; nil on error
 //   - error: errs.ErrMetricNotFound if the blob does not hold the metric;
 //     errs.ErrInvalidNumOfDataPoints if pointsPerBlob is below ExtractSingleBlob, the metric has no points,
-//     an output blob would hold more than 65535 points, or the metric's records do not decode to its point count
-//     and end where its data ends;
+//     an output blob would hold more than 65535 points,
+//     the metric has more points than one call takes (math.MaxInt/16, which only a 32-bit platform can reach),
+//     or the metric's records do not decode to its point count and end where its data ends;
 //     errs.ErrInvalidExtractOption for a nil option, numeric encoder options, tags turned off over a blob with tags,
-//     or a start time the header cannot store; otherwise the encoder's error for a blob it writes
+//     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
+//     A blob written from the source's records is held to the size limits by its own size.
 //
 // Example:
 //
@@ -178,8 +182,10 @@ func (b TextBlob) ExtractMetricByName(metricName string, pointsPerBlob int, opts
 // moved one microsecond past the blob before it when it would not be later.
 //
 // An output blob that is exactly one blob's points of the metric, in the timestamp encoding and tag setting
-// that blob has, is written from the blob's records as they are,
-// with its first timestamp written again against the new start time.
+// that blob has, and for raw timestamps in its byte order too,
+// is written from the blob's records as they are where that is possible, and is encoded where it is not;
+// which of the two wrote a blob is not part of the contract.
+// With delta timestamps the first one is written again, as the difference from the new start time.
 // ExtractPerSourceBlob gives every output blob such boundaries.
 // The records are checked first, as for any output blob.
 //
@@ -200,8 +206,9 @@ func (b TextBlob) ExtractMetricByName(metricName string, pointsPerBlob int, opts
 //   - [][]byte: The output blobs in the order of their points; nil on error
 //   - error: errs.ErrMetricNotFound if no text blob of the set holds the metric;
 //     errs.ErrInvalidNumOfDataPoints if pointsPerBlob is below ExtractSingleBlob, the metric has no points,
-//     an output blob would hold more than 65535 points, or the metric's records do not decode to its point count
-//     and end where its data ends;
+//     an output blob would hold more than 65535 points,
+//     the metric has more points than one call takes (math.MaxInt/16, which only a 32-bit platform can reach),
+//     or the metric's records do not decode to its point count and end where its data ends;
 //     errs.ErrInvalidExtractOption for a nil option, numeric encoder options, tags turned off over a blob with tags,
 //     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
 //     A blob written from the source's records is held to the size limits by its own size.
@@ -225,6 +232,8 @@ func (bs BlobSet) ExtractTextMetric(metricID uint64, pointsPerBlob int, opts ...
 // ExtractTextMetricByName writes the text metric with the given name as blobs that hold that metric alone.
 //
 // It is ExtractTextMetric for a metric name, resolved as AllTextsByName resolves it.
+// The output is started by name and carries a metric names payload, as the text encoder writes one by default,
+// also when no blob of the set stores the name; pass WithoutMetricNames to leave it out.
 //
 // Parameters:
 //   - metricName: The metric's name
@@ -435,7 +444,8 @@ func (set *textExtractSettings) copies(b *TextBlob, tags bool) bool {
 // The caller has walked the records, which checks them, and found copies true of the member's blob.
 //
 // A delta timestamp is the difference from the timestamp before, and a metric's first one from the blob's start time,
-// so the first record's timestamp is written again against the output's start time; nothing after it changes.
+// so with delta timestamps the first record's is written again against the output's start time; nothing after it changes.
+// A raw timestamp is stored in full, and its records are copied whole.
 // The blob is laid out as the text encoder lays out one metric:
 // header, names payload, one index entry at offset zero, then the data.
 func (set *textExtractSettings) copyBlob(start time.Time, m *textExtractMember) ([]byte, error) {

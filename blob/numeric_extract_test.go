@@ -953,6 +953,12 @@ func TestExtractNumeric_Limits(t *testing.T) {
 		require.Nil(t, out)
 	})
 
+	t.Run("an option the call cannot follow is reported before the limit", func(t *testing.T) {
+		out, err := source(6554).ExtractNumericMetric(1, ExtractSingleBlob, WithExtractTextEncoderOptions(WithTextTagsEnabled(true)))
+		require.ErrorIs(t, err, errs.ErrInvalidExtractOption)
+		require.Nil(t, out)
+	})
+
 	t.Run("an encoding option changes the limit", func(t *testing.T) {
 		bs := source(8191, encodings(format.TypeRaw, format.TypeRaw)...)
 		out, err := bs.ExtractNumericMetric(1, ExtractSingleBlob, WithExtractEncoderOptions(WithValueEncoding(format.TypeGorilla)))

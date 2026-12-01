@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"bytes"
 	"math"
 	"sync"
 	"testing"
@@ -202,6 +203,29 @@ func TestExtractStartTimes(t *testing.T) {
 	}
 }
 
+// The types below stand in for an option by embedding one, as a caller's own type can.
+type (
+	wrappedExtractOption struct{ ExtractOption }
+	wrappedNumericOption struct{ NumericEncoderOption }
+	wrappedTextOption    struct{ TextEncoderOption }
+	// wrappedUnexported holds its option in an unexported field, which the nil check must read all the same.
+	wrappedUnexported struct{ *wrappedExtractOption }
+	// The next two embed an option at two depths, of which the language takes the direct one.
+	wrappedTwoDepths struct {
+		wrappedExtractOption
+		ExtractOption
+	}
+	wrappedTwoNumeric struct {
+		wrappedNumericOption
+		NumericEncoderOption
+	}
+	// wrappedCycle can point at itself beside the option it stands for.
+	wrappedCycle struct {
+		*wrappedCycle
+		ExtractOption
+	}
+)
+
 func TestExtractConfig_NilOptions(t *testing.T) {
 	// A nil pointer inside the option interface is not a nil interface, and options.Apply would dereference it all the same.
 	var (
@@ -219,6 +243,48 @@ func TestExtractConfig_NilOptions(t *testing.T) {
 		{name: "nil numeric encoder option", opts: []ExtractOption{WithExtractEncoderOptions(WithTagsEnabled(true), nil)}},
 		{name: "nil numeric encoder option pointer", opts: []ExtractOption{WithExtractEncoderOptions(typedNilNumeric)}},
 		{name: "nil text encoder option", opts: []ExtractOption{WithExtractTextEncoderOptions(nil)}},
+		{name: "nil pointer to a type that embeds an option", opts: []ExtractOption{(*wrappedExtractOption)(nil)}},
+		{
+			name: "nil pointer to a type that embeds a numeric encoder option",
+			opts: []ExtractOption{WithExtractEncoderOptions((*wrappedNumericOption)(nil))},
+		},
+		{
+			name: "nil pointer to a type that embeds a text encoder option",
+			opts: []ExtractOption{WithExtractTextEncoderOptions((*wrappedTextOption)(nil))},
+		},
+		{name: "a type that embeds a nil option", opts: []ExtractOption{wrappedExtractOption{}}},
+		{name: "pointer to a type that embeds a nil option", opts: []ExtractOption{&wrappedExtractOption{}}},
+		{
+			name: "a type that embeds a nil pointer to one that embeds an option",
+			opts: []ExtractOption{wrappedExtractOption{(*wrappedExtractOption)(nil)}},
+		},
+		{
+			name: "a type around one that embeds a nil option",
+			opts: []ExtractOption{wrappedExtractOption{&wrappedExtractOption{wrappedExtractOption{}}}},
+		},
+		{name: "a nil pointer in an unexported field", opts: []ExtractOption{wrappedUnexported{}}},
+		{name: "a nil option under an unexported field", opts: []ExtractOption{wrappedUnexported{&wrappedExtractOption{}}}},
+		{
+			name: "a type that embeds a nil numeric encoder option",
+			opts: []ExtractOption{WithExtractEncoderOptions(wrappedNumericOption{})},
+		},
+		{
+			name: "a type that embeds a nil text encoder option",
+			opts: []ExtractOption{WithExtractTextEncoderOptions(&wrappedTextOption{})},
+		},
+		{
+			name: "a nil direct option beside a deeper one",
+			opts: []ExtractOption{wrappedTwoDepths{wrappedExtractOption: wrappedExtractOption{WithExtractStartTime(time.UnixMilli)}}},
+		},
+		{
+			name: "a nil direct numeric encoder option beside a deeper one",
+			opts: []ExtractOption{WithExtractEncoderOptions(
+				wrappedTwoNumeric{wrappedNumericOption: wrappedNumericOption{WithTagsEnabled(true)}})},
+		},
+		{
+			name: "nil numeric encoder option after one the encoder refuses",
+			opts: []ExtractOption{WithExtractEncoderOptions(WithTimestampEncoding(format.TypeGorilla), nil)},
+		},
 		{name: "nil start time function", opts: []ExtractOption{WithExtractStartTime(nil)}},
 	}
 
@@ -229,6 +295,33 @@ func TestExtractConfig_NilOptions(t *testing.T) {
 			require.Nil(t, cfg)
 		})
 	}
+}
+
+// TestExtractConfig_WrappedOptions checks that a caller's type that embeds an option is applied like the option.
+func TestExtractConfig_WrappedOptions(t *testing.T) {
+	cfg, err := newExtractConfig([]ExtractOption{
+		&wrappedExtractOption{WithExtractStartTime(time.UnixMilli)},
+		wrappedExtractOption{WithExtractEncoderOptions(&wrappedNumericOption{WithTagsEnabled(true)})},
+		WithExtractTextEncoderOptions(wrappedTextOption{WithTextTagsEnabled(true)}),
+		wrappedUnexported{&wrappedExtractOption{WithExtractEncoderOptions()}},
+		// The direct option is the one applied, also beside a deeper one that is nil.
+		wrappedTwoDepths{ExtractOption: WithExtractEncoderOptions(wrappedTwoNumeric{NumericEncoderOption: WithBigEndian()})},
+	})
+	require.NoError(t, err)
+	require.Len(t, cfg.numericOpts, 2)
+	require.Len(t, cfg.textOpts, 1)
+	require.Equal(t, int64(3000), cfg.startTime(3).UnixMicro())
+
+	cycle := &wrappedCycle{ExtractOption: WithExtractStartTime(time.UnixMicro)}
+	cycle.wrappedCycle = cycle
+	cfg, err = newExtractConfig([]ExtractOption{cycle})
+	require.NoError(t, err)
+	require.NotNil(t, cfg.startTime)
+
+	// An option the encoder refuses is not a nil one: its error is the encoder's to report.
+	cfg, err = newExtractConfig([]ExtractOption{WithExtractEncoderOptions(WithTimestampEncoding(format.TypeGorilla))})
+	require.NoError(t, err)
+	require.Len(t, cfg.numericOpts, 1)
 }
 
 func TestExtractConfig_CollectsInOrder(t *testing.T) {
@@ -282,5 +375,42 @@ func TestBlobBase_CompressionRecord(t *testing.T) {
 		blob, err := dec.Decode()
 		require.NoError(t, err)
 		require.Equal(t, comp, blob.timestampCompression(), "text data %s", comp)
+	}
+}
+
+// TestExtract_NamesHashToTheirIDs pins what the extraction relies on when it starts an output blob by a name
+// it read from the source: a decoder refuses a blob whose name does not hash to its entry's ID,
+// so the ID the output is written under is the one the metric was asked for by.
+func TestExtract_NamesHashToTheirIDs(t *testing.T) {
+	flip := func(data []byte) []byte {
+		i := bytes.Index(data, []byte("cpu.usage"))
+		require.Positive(t, i)
+		data[i+8] = 'f'
+
+		return data
+	}
+	numeric := []handleTestMetric{extractTestMetric(0, "cpu.usage", 0, 20)}
+	text := textTestMember{metrics: []textTestMetric{textTestMetricOf(0, "cpu.usage", 0, 20)}, names: true}
+
+	for name, data := range map[string][]byte{
+		"numeric":    flip(handleTestBlobBytes(t, handleTestStart, numeric, true)),
+		"numeric v2": flip(handleTestBlobBytes(t, handleTestStart, numeric, true, WithBlobLayoutV2())),
+		"text":       flip(textTestBlobBytes(t, handleTestStart, text)),
+	} {
+		_, err := DecodeBlobSet(data)
+		require.ErrorIs(t, err, errs.ErrHashMismatch, name)
+
+		if name == "text" {
+			dec, err := NewTextDecoderBorrowed(data)
+			require.NoError(t, err)
+			_, err = dec.Decode()
+			require.ErrorIs(t, err, errs.ErrHashMismatch, "%s, names borrowed", name)
+
+			continue
+		}
+		dec, err := NewNumericDecoderBorrowed(data)
+		require.NoError(t, err)
+		_, err = dec.Decode()
+		require.ErrorIs(t, err, errs.ErrHashMismatch, "%s, names borrowed", name)
 	}
 }
