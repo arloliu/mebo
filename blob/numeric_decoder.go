@@ -154,6 +154,7 @@ func (d *NumericDecoder) Decode() (NumericBlob, error) {
 
 				return 0
 			}(), // 0=little, 1=big
+			compression:     d.header.Flag.CompressionType,
 			startTimeMicros: d.header.StartTime, // Direct int64 assignment (optimized)
 		},
 	}

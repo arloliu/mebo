@@ -68,4 +68,10 @@ var (
 	// input it cannot represent — two different names would collapse onto the
 	// same key in an ID-keyed map, so the operation cannot proceed.
 	ErrCollisionNotSupported = errors.New("hash collision not supported by this operation")
+	// ErrMetricNotFound indicates that no blob of the requested kind holds the metric an operation was asked for.
+	ErrMetricNotFound = errors.New("metric not found")
+	// ErrInvalidExtractOption indicates an option an extraction cannot follow:
+	// a nil option, encoder options of the other blob kind, tags turned off over a source that has them,
+	// or a start time the blob header cannot store.
+	ErrInvalidExtractOption = errors.New("invalid extract option")
 )

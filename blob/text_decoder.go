@@ -142,6 +142,7 @@ func (d *TextDecoder) Decode() (TextBlob, error) {
 
 				return 0
 			}(), // 0=little, 1=big
+			compression:     d.header.Flag.DataCompression,
 			startTimeMicros: d.header.StartTime, // Direct int64 assignment (optimized)
 		},
 	}

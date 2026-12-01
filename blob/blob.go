@@ -106,13 +106,19 @@ type BlobReader interface {
 // independently of layout version. Codecs (Raw, Delta, Gorilla, Chimp) are orthogonal
 // to the container layout and can be freely combined with any layout version.
 type blobBase struct {
-	tsEncType       format.EncodingType // Timestamp encoding type (hot: decoder selection)
-	valEncType      format.EncodingType // Value encoding type (hot: decoder selection)
-	flags           uint16              // Packed flags: endian, tsEnc, valEnc, tag, etc. (hot: feature checks)
-	formatVersion   uint8               // 1=v1 layout, 2=v2 layout (shared timestamp table)
-	sameByteOrder   bool                // Whether the blob uses the same byte order as the system (hot: decoder optimization)
-	endianType      uint8               // 0=little, 1=big (warm: Engine() only)
-	startTimeMicros int64               // Unix timestamp in microseconds (warm: metadata queries)
+	tsEncType     format.EncodingType // Timestamp encoding type (hot: decoder selection)
+	valEncType    format.EncodingType // Value encoding type (hot: decoder selection)
+	flags         uint16              // Packed flags: endian, tsEnc, valEnc, tag, etc. (hot: feature checks)
+	formatVersion uint8               // 1=v1 layout, 2=v2 layout (shared timestamp table)
+	sameByteOrder bool                // Whether the blob uses the same byte order as the system (hot: decoder optimization)
+	endianType    uint8               // 0=little, 1=big (warm: Engine() only)
+	// compression is the header's compression byte, kept for an extraction to write the same.
+	// The low four bits hold the timestamp payload's type, or the data section's in a text blob;
+	// the high four hold the value payload's.
+	// It takes the struct's one byte of padding.
+	// Zero, on a blob that no decoder produced, reads as no compression.
+	compression     uint8
+	startTimeMicros int64 // Unix timestamp in microseconds (warm: metadata queries)
 }
 
 const (
@@ -217,6 +223,16 @@ func (m *indexMaps[T]) finalizeNames(names []string, borrowed bool) error {
 	return nil
 }
 
+// unpackCompression reads one half of blobBase.compression.
+// Zero, which only a blob that no decoder produced has, reads as no compression.
+func unpackCompression(half uint8) format.CompressionType {
+	if half == 0 {
+		return format.CompressionNone
+	}
+
+	return format.CompressionType(half)
+}
+
 // cloneNamesOwned returns an owning copy of names. When the source names alias a
 // borrowed backing array (a zero-copy borrowed decode), each string is
 // deep-copied via strings.Clone so the result never references the borrowed
@@ -314,6 +330,17 @@ func (b blobBase) HasTag() bool {
 // HasMetricNames returns whether metric names payload is enabled.
 func (b blobBase) HasMetricNames() bool {
 	return (b.flags & section.FlagMetricNames) != 0
+}
+
+// timestampCompression returns how the decoder found the timestamp payload compressed,
+// or the data section of a text blob.
+func (b blobBase) timestampCompression() format.CompressionType {
+	return unpackCompression(b.compression & 0x0f)
+}
+
+// valueCompression returns how the decoder found the value payload of a numeric blob compressed.
+func (b blobBase) valueCompression() format.CompressionType {
+	return unpackCompression(b.compression >> 4)
 }
 
 // getOrdinal returns the ordinal (index into `sorted`) of the FIRST entry with
