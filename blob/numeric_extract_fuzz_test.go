@@ -1,24 +1,55 @@
 package blob
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/arloliu/mebo/errs"
+	"github.com/arloliu/mebo/format"
 )
 
-// FuzzExtractNumeric feeds blobs the decoder accepts through every extraction mode.
-// An extraction either fails or gives blobs that read back the points the source reads; it never panics.
-func FuzzExtractNumeric(f *testing.F) {
-	for _, seed := range numericFuzzSeeds(f) {
-		f.Add(seed, uint8(0), 7)
+// fuzzExtractBothWays extracts by copying where the extraction can and by encoding everything, and checks that they agree:
+// both fail with the same error, or copying succeeds and encoding fails on nothing but the size of its larger blob.
+// It returns the two outputs, the copied one twice when it alone was written, and false when the extraction failed.
+func fuzzExtractBothWays(t *testing.T, extract func(opts ...ExtractOption) ([][]byte, error)) ([2][][]byte, bool) {
+	t.Helper()
+	out, err := extract()
+	encoded, encodeErr := extract(extractEncodeOnly())
+	if err != nil {
+		require.EqualError(t, encodeErr, err.Error(), "copying and encoding fail alike")
+		require.Nil(t, out)
+		require.Nil(t, encoded)
+
+		return [2][][]byte{}, false
+	}
+	if encodeErr != nil {
+		// The copy stands on the size of the blob it wrote; only the encoder's larger one can be refused.
+		require.True(t, errors.Is(encodeErr, errs.ErrDecompressedSizeExceedsLimit) ||
+			errors.Is(encodeErr, errs.ErrBlobSizeExceedsLimit), "encoding failed where copying succeeded: %v", encodeErr)
+		require.Nil(t, encoded)
+		encoded = out
 	}
 
-	f.Fuzz(func(t *testing.T, data []byte, pick uint8, pointsPerBlob int) {
-		dec, err := NewNumericDecoder(data)
-		if err != nil {
-			return
-		}
-		blob, err := dec.Decode()
+	return [2][][]byte{out, encoded}, true
+}
+
+// FuzzExtractNumeric feeds blobs the decoder accepts through every extraction mode,
+// written by copying columns where the extraction can and by encoding everything.
+// An extraction either fails or gives blobs that read back the points the source reads; it never panics.
+// Copying never fails where encoding succeeds, and where both fail they give the same error.
+// A copy may succeed where the encoder would write the points too large, and nowhere else.
+func FuzzExtractNumeric(f *testing.F) {
+	for i, seed := range numericFuzzSeeds(f) {
+		f.Add(seed, uint8(0), 7, uint8(i))
+	}
+	compressions := []format.CompressionType{
+		format.CompressionNone, format.CompressionZstd, format.CompressionS2, format.CompressionLZ4,
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte, pick uint8, pointsPerBlob int, compress uint8) {
+		blob, err := decodeNumericFuzz(NewNumericDecoder, data)
 		if err != nil || blob.MetricCount() == 0 {
 			return
 		}
@@ -31,20 +62,26 @@ func FuzzExtractNumeric(f *testing.F) {
 		}
 		bs := NewBlobSet([]NumericBlob{blob}, nil)
 
-		for _, mode := range []int{pointsPerBlob, ExtractPerSourceBlob, ExtractSingleBlob} {
-			out, err := blob.ExtractMetric(id, mode)
-			if err != nil {
-				require.Nil(t, out)
+		// Compress the output as the input picks, which a copy takes over a column it did not encode.
+		recompress := WithExtractEncoderOptions(
+			WithTimestampCompression(compressions[compress%4]), WithValueCompression(compressions[compress/4%4]))
 
+		for _, mode := range []int{pointsPerBlob, ExtractPerSourceBlob, ExtractSingleBlob} {
+			both, ok := fuzzExtractBothWays(t, func(opts ...ExtractOption) ([][]byte, error) {
+				return blob.ExtractMetric(id, mode, append(opts, recompress)...)
+			})
+			if !ok {
 				continue
 			}
 
 			want := extractSourcePoints(t, bs, extractReadID(id))
-			back, err := DecodeBlobSet(out...)
-			require.NoError(t, err)
-			h, ok := back.NumericMetric(id)
-			require.True(t, ok)
-			require.Equal(t, want, extractPoints(&h))
+			for _, written := range both {
+				back, err := DecodeBlobSet(written...)
+				require.NoError(t, err)
+				h, ok := back.NumericMetric(id)
+				require.True(t, ok)
+				require.Equal(t, want, extractPoints(&h))
+			}
 		}
 	})
 }
