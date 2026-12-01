@@ -1,0 +1,221 @@
+package blob
+
+import (
+	"math"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/arloliu/mebo/errs"
+	"github.com/arloliu/mebo/format"
+	"github.com/arloliu/mebo/internal/options"
+)
+
+func TestExtractChunkSizes(t *testing.T) {
+	tests := []struct {
+		name          string
+		pointsPerBlob int
+		members       []int
+		want          []int
+	}{
+		{name: "fixed count, last one short", pointsPerBlob: 7, members: []int{20, 20}, want: []int{7, 7, 7, 7, 7, 5}},
+		{name: "fixed count divides evenly", pointsPerBlob: 10, members: []int{20, 20}, want: []int{10, 10, 10, 10}},
+		{name: "one point per blob", pointsPerBlob: 1, members: []int{2, 1}, want: []int{1, 1, 1}},
+		{name: "count equal to the total", pointsPerBlob: 40, members: []int{20, 20}, want: []int{40}},
+		{name: "count above the total", pointsPerBlob: math.MaxInt, members: []int{20, 20}, want: []int{40}},
+		{name: "per source blob", pointsPerBlob: ExtractPerSourceBlob, members: []int{3, 20, 1}, want: []int{3, 20, 1}},
+		{name: "single blob", pointsPerBlob: ExtractSingleBlob, members: []int{3, 20, 1}, want: []int{24}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			total, err := extractTotal(tt.members)
+			require.NoError(t, err)
+			got, err := extractChunkSizes(tt.pointsPerBlob, tt.members, total)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	_, err := extractChunkSizes(-2, []int{20}, 20)
+	require.ErrorIs(t, err, errs.ErrInvalidNumOfDataPoints)
+}
+
+// TestExtractTotal checks the sum of the members' points at the most one call takes,
+// which on a 32-bit platform a set of large members reaches:
+// past it the sum, or the size in bytes of the columns decoded from it, would not fit an int.
+func TestExtractTotal(t *testing.T) {
+	const limit = extractMaxPoints
+	require.LessOrEqual(t, uint64(limit), uint64(math.MaxInt)/uint64(unsafe.Sizeof("")), "a tag column of that many points fits")
+	require.LessOrEqual(t, uint64(limit), uint64(math.MaxInt)/8, "a timestamp or value column of that many points fits")
+
+	total, err := extractTotal([]int{limit - 5, 2, 3})
+	require.NoError(t, err)
+	require.Equal(t, limit, total)
+
+	for _, members := range [][]int{
+		{limit, 1}, {limit - 5, 2, 4}, {limit/2 + 1, limit/2 + 1}, {math.MaxInt, 1}, {math.MaxInt, math.MaxInt}, {1, math.MaxInt},
+	} {
+		total, err = extractTotal(members)
+		require.ErrorIs(t, err, errs.ErrInvalidNumOfDataPoints)
+		require.Zero(t, total)
+	}
+}
+
+func TestExtractStartTimes(t *testing.T) {
+	const maxMicros, minMicros = math.MaxInt64, math.MinInt64
+	nanos := func(ts int64) time.Time { return time.Unix(0, ts) }
+
+	tests := []struct {
+		name    string
+		convert func(int64) time.Time
+		first   []int64 // the first timestamp of each output blob
+		want    []int64 // the start times in Unix microseconds; shorter than first when the next one is an error
+	}{
+		{name: "increasing timestamps are kept", first: []int64{10, 20, 35}, want: []int64{10, 20, 35}},
+		{name: "a repeated timestamp moves one microsecond on", first: []int64{10, 10, 10}, want: []int64{10, 11, 12}},
+		{name: "a timestamp that goes back follows the blob before", first: []int64{10, 3, 4, 50}, want: []int64{10, 11, 12, 50}},
+		{name: "the lowest timestamp", first: []int64{minMicros, minMicros}, want: []int64{minMicros, minMicros + 1}},
+		{name: "an adjustment reaches the highest", first: []int64{maxMicros - 1, 0}, want: []int64{maxMicros - 1, maxMicros}},
+		{name: "nothing later than the highest", first: []int64{maxMicros, maxMicros}, want: []int64{maxMicros}},
+		{name: "nothing later after an adjustment to the highest", first: []int64{maxMicros - 1, 0, 0}, want: []int64{maxMicros - 1, maxMicros}},
+		{name: "milliseconds", convert: time.UnixMilli, first: []int64{5, 6}, want: []int64{5000, 6000}},
+		{
+			name: "results under a microsecond apart count as equal", convert: nanos,
+			first: []int64{100, 200, 1700}, want: []int64{0, 1, 2},
+		},
+		{
+			name:    "a conversion after the range",
+			convert: func(int64) time.Time { return time.UnixMicro(maxMicros).Add(time.Microsecond) },
+			first:   []int64{1}, want: []int64{},
+		},
+		{
+			// The header drops what is finer than a microsecond, so these are the last microsecond it stores.
+			name:    "the last microsecond and a nanosecond",
+			convert: func(int64) time.Time { return time.UnixMicro(maxMicros).Add(time.Nanosecond) },
+			first:   []int64{1}, want: []int64{maxMicros},
+		},
+		{
+			name:    "the last microsecond and 999 nanoseconds",
+			convert: func(int64) time.Time { return time.UnixMicro(maxMicros).Add(999 * time.Nanosecond) },
+			first:   []int64{1}, want: []int64{maxMicros},
+		},
+		{
+			name:    "a conversion before the range",
+			convert: func(int64) time.Time { return time.UnixMicro(minMicros).Add(-time.Microsecond) },
+			first:   []int64{1}, want: []int64{},
+		},
+		{
+			name:    "a nanosecond before the range",
+			convert: func(int64) time.Time { return time.UnixMicro(minMicros).Add(-time.Nanosecond) },
+			first:   []int64{1}, want: []int64{},
+		},
+		{
+			name:    "the ends of the range convert",
+			convert: time.UnixMicro,
+			first:   []int64{minMicros, maxMicros}, want: []int64{minMicros, maxMicros},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			starts := extractStartTimes{convert: tt.convert}
+			for i, first := range tt.first {
+				start, err := starts.next(first)
+				if i >= len(tt.want) {
+					require.ErrorIs(t, err, errs.ErrInvalidExtractOption)
+
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tt.want[i], start.UnixMicro(), "start time of blob %d", i)
+			}
+			require.Len(t, tt.want, len(tt.first), "an error was expected")
+		})
+	}
+}
+
+func TestExtractConfig_NilOptions(t *testing.T) {
+	// A nil pointer inside the option interface is not a nil interface, and options.Apply would dereference it all the same.
+	var (
+		typedNilNumeric *options.Func[*NumericEncoderConfig]
+		typedNilExtract *options.Func[*extractConfig]
+	)
+
+	tests := []struct {
+		name string
+		opts []ExtractOption
+	}{
+		{name: "nil option", opts: []ExtractOption{nil}},
+		{name: "nil option after a valid one", opts: []ExtractOption{WithExtractStartTime(time.UnixMilli), nil}},
+		{name: "nil option pointer", opts: []ExtractOption{typedNilExtract}},
+		{name: "nil numeric encoder option", opts: []ExtractOption{WithExtractEncoderOptions(WithTagsEnabled(true), nil)}},
+		{name: "nil numeric encoder option pointer", opts: []ExtractOption{WithExtractEncoderOptions(typedNilNumeric)}},
+		{name: "nil text encoder option", opts: []ExtractOption{WithExtractTextEncoderOptions(nil)}},
+		{name: "nil start time function", opts: []ExtractOption{WithExtractStartTime(nil)}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := newExtractConfig(tt.opts)
+			require.ErrorIs(t, err, errs.ErrInvalidExtractOption)
+			require.Nil(t, cfg)
+		})
+	}
+}
+
+func TestExtractConfig_CollectsInOrder(t *testing.T) {
+	cfg, err := newExtractConfig([]ExtractOption{
+		WithExtractEncoderOptions(WithTagsEnabled(false)),
+		WithExtractEncoderOptions(),
+		WithExtractTextEncoderOptions(),
+		WithExtractEncoderOptions(WithTagsEnabled(true), WithBigEndian()),
+		WithExtractStartTime(time.UnixMilli),
+	})
+	require.NoError(t, err)
+	require.Len(t, cfg.numericOpts, 3)
+	require.Empty(t, cfg.textOpts)
+	require.Equal(t, int64(7000), cfg.startTime(7).UnixMicro())
+
+	cfg, err = newExtractConfig(nil)
+	require.NoError(t, err)
+	require.Nil(t, cfg.startTime)
+}
+
+// TestBlobBase_CompressionRecord pins the size every numeric handle part embeds,
+// and checks that both decoders record how they found the payloads compressed.
+func TestBlobBase_CompressionRecord(t *testing.T) {
+	require.Equal(t, uintptr(16), unsafe.Sizeof(blobBase{}))
+
+	// A blob that no decoder produced reads as uncompressed.
+	require.Equal(t, format.CompressionNone, blobBase{}.timestampCompression())
+	require.Equal(t, format.CompressionNone, blobBase{}.valueCompression())
+
+	types := []format.CompressionType{format.CompressionNone, format.CompressionZstd, format.CompressionS2, format.CompressionLZ4}
+	ts, vals, _ := handleTestSeries(20, 0, 1)
+	metrics := []handleTestMetric{{id: 1, name: "m", ts: ts, vals: vals}}
+	for _, tsComp := range types {
+		for _, valComp := range types {
+			blob := handleTestBlob(t, metrics, false, WithTimestampCompression(tsComp), WithValueCompression(valComp))
+			require.Equal(t, tsComp, blob.timestampCompression(), "timestamps %s, values %s", tsComp, valComp)
+			require.Equal(t, valComp, blob.valueCompression(), "timestamps %s, values %s", tsComp, valComp)
+		}
+	}
+
+	for _, comp := range types {
+		enc, err := NewTextEncoder(time.UnixMicro(handleTestStart), WithTextDataCompression(comp))
+		require.NoError(t, err)
+		require.NoError(t, enc.StartMetricID(1, 1))
+		require.NoError(t, enc.AddDataPoint(handleTestStart, "v", ""))
+		require.NoError(t, enc.EndMetric())
+		data, err := enc.Finish()
+		require.NoError(t, err)
+		dec, err := NewTextDecoder(data)
+		require.NoError(t, err)
+		blob, err := dec.Decode()
+		require.NoError(t, err)
+		require.Equal(t, comp, blob.timestampCompression(), "text data %s", comp)
+	}
+}
