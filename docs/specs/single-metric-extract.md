@@ -1,14 +1,14 @@
 # Design: extract one metric into single-metric blobs
 
 **Date:** 2026-12-01
-**Status:** the first two phases (numeric: decode and encode, and the column copy) are implemented; text is not.
+**Status:** implemented, numeric and text.
 Owner request (2026-12-01): take one metric, by ID or by name, out of a blob or a blob set that holds many,
 and write it as blobs that hold that metric alone.
 The caller chooses how the points are divided among the output blobs.
 The purpose is to lay stored data out again, for example 30-point blobs into 200-point blobs.
 
 The design covers numeric and text metrics.
-Numeric is built first; text is designed here with it, so that one contract is reviewed for both.
+Numeric was built first; text is designed here with it, so that one contract is reviewed for both.
 
 ## Goal
 
@@ -439,6 +439,18 @@ with the same caveat of one binary on one machine:
 The copy writes a source blob's points 2.7 to 7.9 times as fast as the encoder does, so it stays.
 What is left of its time is the decode that checks the columns.
 
+Text (`BenchmarkExtractTextMetric`, 96 blobs of 30 points, one metric of short values, per point, same caveat):
+
+| Data compression | 200 points per blob | One blob | Per source blob, copied | Per source blob, encoded |
+|---|---|---|---|---|
+| Zstd (the default) | 67 ns | 57 ns | 120 ns | 142 ns |
+| S2 | not measured | not measured | 30 ns | 53 ns |
+| None | 33 ns | not measured | 24 ns | 40 ns |
+
+With Zstd, compressing each output blob is three quarters of the time per source blob, copied or encoded,
+so the copy gains a sixth there and 1.7 times without it.
+What else the copy spends is the decode of every point into strings, which a copied blob does not use.
+
 ## Phases
 
 1. **Numeric, decode and encode.**
@@ -469,7 +481,11 @@ Each phase gets an external review before it is reported done, and `make test` a
   for a separate piece of bit-level code per encoding.
 - **Joining or cutting text blocks without encoding them.**
   Records are whole bytes, so a walk finds any boundary and one timestamp per joint is written again.
-  Add it if the third phase's benchmark shows the text encoder to be the cost.
+  The third phase's benchmark does not ask for it: with the default compression the encoder is a small part of the time.
+- **Checking a text block without decoding it where it is copied.**
+  Every member's points are decoded into strings before a blob is written, which a copied blob does not need:
+  the walk that checks its records and its first timestamp are enough.
+  It would bring the text copy closer to the numeric one where the data is not compressed with Zstd.
 - **Reusing one encoder across output blobs.**
   The encoders have no reset.
   A profile of the first phase's benchmark, per source blob over Chimp and ALP,
@@ -626,4 +642,14 @@ The second found the reverse, a copy that succeeds where the encoder's larger bl
 That is left as it is and stated under "Numeric: copying a column"; the third review agreed.
 The third found a size sum that could overflow on a 32-bit platform, now added in 64 bits.
 The fourth found nothing.
+
+The owner confirmed on 2026-12-01 that a copy which succeeds where the encoder's larger blob would be refused stands.
+
+The third phase had one Codex review of the code (`tmp/single-metric-extract_phase3_post_implementation_review_v1.md`).
+It found the text writer, the timestamp written again in a copied block, the tag rule and the shared source resolution sound,
+and nothing that blocks merging.
+It asked for the probe encoder's second buffer to be returned to its pool,
+and named tests that were missing, which were added:
+a copied blob with an adjusted start time, a first timestamp longer than it needs to be,
+a blob of 65535 points copied whole, an empty name, two names of one blob on one ID, and concurrent calls.
 
