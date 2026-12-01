@@ -8,7 +8,6 @@ import (
 
 	"github.com/arloliu/mebo/errs"
 	ienc "github.com/arloliu/mebo/internal/encoding"
-	"github.com/arloliu/mebo/internal/hash"
 	"github.com/arloliu/mebo/section"
 )
 
@@ -18,21 +17,10 @@ type numericExtractMember struct {
 	entry section.NumericIndexEntry
 }
 
-// numericExtractSource is one metric as resolved over the blobs it is extracted from.
-//
-// Three sets of blobs decide three things, and are kept apart:
-// every blob that holds the metric decides its identity (name, named),
-// the blobs with points of it decide the settings and give the points (members),
-// and tags are on when any of those has them (tagged).
+// numericExtractSource is one numeric metric as resolved over the blobs it is extracted from.
 type numericExtractSource struct {
+	extractSource
 	members []numericExtractMember // the blobs with points of the metric, in the source's order
-	counts  []int                  // the point count of each member
-	name    string                 // the metric's name, when hasName
-	id      uint64                 // the metric's ID
-	hasName bool                   // the source knows the metric's name; a name can be empty in a blob another writer made
-	named   bool                   // some blob that holds the metric carries a names payload
-	tagged  bool                   // some member has tags
-	total   int                    // the points of all members
 }
 
 // numericExtractColumns holds every point of the metric, member after member.
@@ -93,57 +81,16 @@ func extractNumericMetric(blobs []NumericBlob, r setEntryResolver, pointsPerBlob
 // resolveNumericExtractSource finds the metric in every blob, as the set's readers resolve it.
 // A blob that holds the metric without points still counts for the metric's identity, and gives no points.
 func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numericExtractSource, error) {
-	src := numericExtractSource{
-		members: make([]numericExtractMember, 0, len(blobs)),
-		counts:  make([]int, 0, len(blobs)),
-		name:    r.metricName,
-		id:      r.metricID,
-		hasName: r.byName,
-	}
-	if r.byName {
-		src.id = hash.ID(r.metricName)
-	} else if r.collided {
-		src.name, src.hasName = r.target, true
-	}
-
-	found := false
-	for i := range blobs {
-		b := &blobs[i]
-		entry := r.entry(b)
-		if entry == nil {
-			continue
-		}
-		found = true
-
-		if b.index.names != nil {
-			src.named = true
-			if !src.hasName {
-				// An ID no two names of the source collide on: entry is the first with the ID, and so is the ordinal.
-				if ord, ok := b.index.getOrdinal(src.id); ok {
-					src.name, src.hasName = b.index.names[ord], true
-				}
-			}
-		}
-		if entry.Count == 0 {
-			continue
-		}
-
-		src.members = append(src.members, numericExtractMember{blob: b, entry: *entry})
-		src.counts = append(src.counts, entry.Count)
-		src.tagged = src.tagged || b.HasTag()
-	}
-
-	switch {
-	case !found && r.byName:
-		return src, fmt.Errorf("%w: numeric metric %q", errs.ErrMetricNotFound, r.metricName)
-	case !found:
-		return src, fmt.Errorf("%w: numeric metric ID %d", errs.ErrMetricNotFound, r.metricID)
-	case len(src.members) == 0:
-		return src, fmt.Errorf("%w: metric ID %d holds no points", errs.ErrInvalidNumOfDataPoints, src.id)
-	}
+	src := numericExtractSource{members: make([]numericExtractMember, 0, len(blobs))}
 
 	var err error
-	src.total, err = extractTotal(src.counts)
+	src.extractSource, err = resolveExtractSource(len(blobs),
+		func(i int) *indexMaps[section.NumericIndexEntry] { return &blobs[i].index }, r, "numeric",
+		func(i int, entry *section.NumericIndexEntry) bool {
+			src.members = append(src.members, numericExtractMember{blob: &blobs[i], entry: *entry})
+
+			return blobs[i].HasTag()
+		})
 
 	return src, err
 }
@@ -400,15 +347,6 @@ func (src *numericExtractSource) settings(cfg *extractConfig) (numericExtractSet
 	}
 
 	return set, nil
-}
-
-// startMetric starts the metric on encoder with n points, by its name when the source knows one.
-func (src *numericExtractSource) startMetric(encoder *NumericEncoder, n int) error {
-	if src.hasName {
-		return encoder.StartMetricName(src.name, n)
-	}
-
-	return encoder.StartMetricID(src.id, n)
 }
 
 // decode returns every point of the metric, each member's columns checked as it is read.

@@ -102,26 +102,34 @@ func (b NumericBlob) verify() error {
 func (b TextBlob) verify() error {
 	entries := b.index.sorted
 	for i := range entries {
-		entry := &entries[i]
-		count := int(entry.Count)
+		if err := b.verifyEntry(&entries[i]); err != nil {
+			return err
+		}
+	}
 
-		// A metric with no points must have no data either, so zero counts are walked too.
-		data, ok := safeSlice(b.dataPayload, int(entry.Offset), int(entry.Size))
-		if !ok {
-			return errIncompleteColumn(entry.MetricID, "record", 0, count)
-		}
+	return nil
+}
 
-		n, used, err := b.walkRecords(data, count)
-		if err != nil {
-			return fmt.Errorf("%w: metric ID %d record %d: %w", errs.ErrInvalidNumOfDataPoints, entry.MetricID, n, err)
-		}
-		if n != count {
-			return errIncompleteColumn(entry.MetricID, "record", n, count)
-		}
-		if used != len(data) {
-			return fmt.Errorf("%w: metric ID %d records end at byte %d of %d",
-				errs.ErrInvalidNumOfDataPoints, entry.MetricID, used, len(data))
-		}
+// verifyEntry checks one metric: its records decode to its point count and end exactly where its data ends.
+func (b TextBlob) verifyEntry(entry *section.TextIndexEntry) error {
+	count := int(entry.Count)
+
+	// A metric with no points must have no data either, so zero counts are walked too.
+	data, ok := safeSlice(b.dataPayload, int(entry.Offset), int(entry.Size))
+	if !ok {
+		return errIncompleteColumn(entry.MetricID, "record", 0, count)
+	}
+
+	n, used, err := b.walkRecords(data, count)
+	if err != nil {
+		return fmt.Errorf("%w: metric ID %d record %d: %w", errs.ErrInvalidNumOfDataPoints, entry.MetricID, n, err)
+	}
+	if n != count {
+		return errIncompleteColumn(entry.MetricID, "record", n, count)
+	}
+	if used != len(data) {
+		return fmt.Errorf("%w: metric ID %d records end at byte %d of %d",
+			errs.ErrInvalidNumOfDataPoints, entry.MetricID, used, len(data))
 	}
 
 	return nil

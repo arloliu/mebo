@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/arloliu/mebo/errs"
+	"github.com/arloliu/mebo/internal/hash"
 	"github.com/arloliu/mebo/internal/options"
 )
 
@@ -39,6 +40,22 @@ type extractConfig struct {
 	// noCopy encodes every output blob, also where a column could be copied, and copied counts the blobs that were copied.
 	noCopy bool
 	copied *int
+}
+
+// extractSource is one metric as resolved over the blobs it is extracted from.
+//
+// Three sets of blobs decide three things, and are kept apart:
+// every blob that holds the metric decides its identity (name, named), also one that holds it without points,
+// the blobs with points of it decide the settings and give the points (the members, which each kind keeps),
+// and tags are on when any of those has them (tagged).
+type extractSource struct {
+	name    string // the metric's name, when hasName
+	id      uint64 // the metric's ID
+	hasName bool   // the source knows the metric's name; a name can be empty in a blob another writer made
+	named   bool   // some blob that holds the metric carries a names payload
+	counts  []int  // the point count of each member
+	tagged  bool   // some member has tags
+	total   int    // the points of all members
 }
 
 // extractStartTimes gives the output blobs of one extraction their start times, each later than the one before.
@@ -154,6 +171,70 @@ func isNilOption[T any](opt options.Option[T]) bool {
 	return ok && f == nil
 }
 
+// extractEntry returns the index entry of the metric r resolves in one blob's index, as the set's readers find it,
+// or nil when the blob does not hold the metric.
+func extractEntry[T indexEntry](m *indexMaps[T], r setEntryResolver) *T {
+	if r.byName {
+		return m.entryForName(r.metricName, r.skipStripped)
+	}
+
+	return m.entryFor(r.metricID, r.target, r.collided)
+}
+
+// resolveExtractSource finds the metric r resolves in each of n blobs of one kind, in order,
+// and calls member for every blob that has points of it, which reports whether that blob has tags.
+// A blob that holds the metric without points still counts for the metric's identity, and gives no points.
+func resolveExtractSource[T indexEntry](
+	n int, index func(i int) *indexMaps[T], r setEntryResolver, kind string, member func(i int, entry *T) bool,
+) (extractSource, error) {
+	src := extractSource{name: r.metricName, id: r.metricID, hasName: r.byName, counts: make([]int, 0, n)}
+	if r.byName {
+		src.id = hash.ID(r.metricName)
+	} else if r.collided {
+		src.name, src.hasName = r.target, true
+	}
+
+	found := false
+	for i := range n {
+		m := index(i)
+		entry := extractEntry(m, r)
+		if entry == nil {
+			continue
+		}
+		found = true
+
+		if m.names != nil {
+			src.named = true
+			if !src.hasName {
+				// An ID no two names of the source collide on: entry is the first with the ID, and so is the ordinal.
+				if ord, ok := m.getOrdinal(src.id); ok {
+					src.name, src.hasName = m.names[ord], true
+				}
+			}
+		}
+		count := int((*entry).GetCount())
+		if count == 0 {
+			continue
+		}
+		src.counts = append(src.counts, count)
+		src.tagged = member(i, entry) || src.tagged
+	}
+
+	switch {
+	case !found && r.byName:
+		return src, fmt.Errorf("%w: %s metric %q", errs.ErrMetricNotFound, kind, r.metricName)
+	case !found:
+		return src, fmt.Errorf("%w: %s metric ID %d", errs.ErrMetricNotFound, kind, r.metricID)
+	case len(src.counts) == 0:
+		return src, fmt.Errorf("%w: metric ID %d holds no points", errs.ErrInvalidNumOfDataPoints, src.id)
+	}
+
+	var err error
+	src.total, err = extractTotal(src.counts)
+
+	return src, err
+}
+
 // extractTotal returns the sum of the members' point counts, or an error when it exceeds extractMaxPoints,
 // which many large members reach on a 32-bit platform.
 func extractTotal(members []int) (int, error) {
@@ -203,6 +284,19 @@ func copiedBlobSize(parts ...int) (int, error) {
 
 	// At most maxBlobBytes, which fits an int on every platform.
 	return int(size), nil
+}
+
+// startMetric starts the metric on an encoder of either kind with n points, by its name when the source knows one.
+func (src *extractSource) startMetric(encoder interface {
+	StartMetricName(metricName string, numOfDataPoints int) error
+	StartMetricID(metricID uint64, numOfDataPoints int) error
+}, n int,
+) error {
+	if src.hasName {
+		return encoder.StartMetricName(src.name, n)
+	}
+
+	return encoder.StartMetricID(src.id, n)
 }
 
 // next returns the start time of the output blob whose first timestamp is given.
