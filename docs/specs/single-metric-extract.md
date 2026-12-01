@@ -261,7 +261,8 @@ the numeric handle's points, or what `AllTexts` yields for a text metric.
        Both paths check this, so a damaged source fails whatever the mode and options.
        Damage to another metric of the same blob does not fail the call,
        and an entry without points is skipped unchecked.
-   - `errs.ErrInvalidExtractOption`: a nil option, a nil encoder option, a nil start time function,
+   - `errs.ErrInvalidExtractOption`: a nil option, a nil encoder option
+     (a nil interface, a nil pointer in one, or a caller's type that embeds either), a nil start time function,
      encoder options of the other kind (rule 6), a start time that cannot be stored (rule 5),
      or tags turned off over a tagged source (rule 7).
      Nil options are found before any option is applied.
@@ -652,4 +653,18 @@ It asked for the probe encoder's second buffer to be returned to its pool,
 and named tests that were missing, which were added:
 a copied blob with an adjusted start time, a first timestamp longer than it needs to be,
 a blob of 65535 points copied whole, an empty name, two names of one blob on one ID, and concurrent calls.
+
+Before the pull request the whole branch had two reviews by readers who had not seen it,
+Codex and Gemini 4 Carbon (`tmp/single-metric-extract_branch_review_codex.md`, `..._gemini.md`, not committed).
+Codex found that a nil pointer to a caller's type that embeds an option passed the nil check and panicked;
+the check now applies each option to a scratch value and takes a nil dereference for a nil option,
+so the language decides which embedded option a caller's type stands for.
+That also finds a nil option embedded in a type passed by value.
+It also found the documentation silent on the limit of one call and on the 32-bit limit of a blob,
+and promising a copy where the code tries one and encodes when it cannot.
+Gemini reported that an output could be written under another ID than the metric's,
+from a blob whose name does not hash to its entry's ID.
+No decoder accepts such a blob, which a test now pins, so the code is unchanged.
+From its smaller points: options are now judged before the point limit for text as for numeric,
+the fuzz targets also extract by name and from a set of two blobs, and three godoc notes were added.
 
