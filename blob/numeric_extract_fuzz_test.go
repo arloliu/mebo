@@ -83,5 +83,46 @@ func FuzzExtractNumeric(f *testing.F) {
 				require.Equal(t, want, extractPoints(&h))
 			}
 		}
+
+		requireFuzzExtractsNumericSet(t, blob, id, int(pick)%len(ids), pointsPerBlob)
 	})
+}
+
+// requireFuzzExtractsNumericSet extracts the metric by its name, where the blob has names,
+// and from a set that holds the blob twice, which repeats every timestamp and makes the start times be adjusted.
+func requireFuzzExtractsNumericSet(t *testing.T, blob NumericBlob, id uint64, ord, pointsPerBlob int) {
+	t.Helper()
+
+	if names := blob.MetricNames(); len(names) > 0 {
+		// The name of an entry may not be the first with its ID, so the points are those the blob reads by that name.
+		single := NewBlobSet([]NumericBlob{blob}, nil)
+		if h, ok := single.NumericMetricByName(names[ord]); ok {
+			if out, err := blob.ExtractMetricByName(names[ord], pointsPerBlob); err == nil {
+				back, err := DecodeBlobSet(out...)
+				require.NoError(t, err)
+				got, ok := back.NumericMetricByName(names[ord])
+				require.True(t, ok)
+				require.Equal(t, extractPoints(&h), extractPoints(&got))
+			}
+		}
+	}
+
+	twice := NewBlobSet([]NumericBlob{blob, blob}, nil)
+	h, ok := twice.NumericMetric(id)
+	if !ok {
+		return
+	}
+	for _, mode := range []int{pointsPerBlob, ExtractPerSourceBlob} {
+		out, err := twice.ExtractNumericMetric(id, mode)
+		if err != nil {
+			require.Nil(t, out)
+
+			continue
+		}
+		back, err := DecodeBlobSet(out...)
+		require.NoError(t, err)
+		got, ok := back.NumericMetric(id)
+		require.True(t, ok)
+		require.Equal(t, extractPoints(&h), extractPoints(&got))
+	}
 }

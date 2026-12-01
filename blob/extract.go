@@ -3,6 +3,7 @@ package blob
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"time"
 
 	"github.com/arloliu/mebo/errs"
@@ -84,8 +85,9 @@ type extractStartTimes struct {
 //	    blob.WithExtractEncoderOptions(blob.WithValueEncoding(format.TypeALP)))
 func WithExtractEncoderOptions(opts ...NumericEncoderOption) ExtractOption {
 	return options.New(func(cfg *extractConfig) error {
+		scratch := NewNumericEncoderConfig(time.Time{})
 		for i, opt := range opts {
-			if isNilOption(opt) {
+			if appliesNil(scratch, opt) {
 				return fmt.Errorf("%w: numeric encoder option %d is nil", errs.ErrInvalidExtractOption, i)
 			}
 		}
@@ -107,8 +109,9 @@ func WithExtractEncoderOptions(opts ...NumericEncoderOption) ExtractOption {
 //   - ExtractOption: An option that fails the extraction with errs.ErrInvalidExtractOption if any of opts is nil
 func WithExtractTextEncoderOptions(opts ...TextEncoderOption) ExtractOption {
 	return options.New(func(cfg *extractConfig) error {
+		scratch := NewTextEncoderConfig(time.Time{})
 		for i, opt := range opts {
-			if isNilOption(opt) {
+			if appliesNil(scratch, opt) {
 				return fmt.Errorf("%w: text encoder option %d is nil", errs.ErrInvalidExtractOption, i)
 			}
 		}
@@ -146,8 +149,9 @@ func WithExtractStartTime(fn func(firstTimestamp int64) time.Time) ExtractOption
 
 // newExtractConfig applies opts in order, after finding any nil among them.
 func newExtractConfig(opts []ExtractOption) (*extractConfig, error) {
+	scratch := &extractConfig{}
 	for i, opt := range opts {
-		if isNilOption(opt) {
+		if appliesNil(scratch, opt) {
 			return nil, fmt.Errorf("%w: option %d is nil", errs.ErrInvalidExtractOption, i)
 		}
 	}
@@ -160,15 +164,23 @@ func newExtractConfig(opts []ExtractOption) (*extractConfig, error) {
 	return cfg, nil
 }
 
-// isNilOption reports whether opt is a nil interface or a nil option pointer inside one,
-// either of which options.Apply would dereference.
-func isNilOption[T any](opt options.Option[T]) bool {
-	if opt == nil {
-		return true
-	}
-	f, ok := opt.(*options.Func[T])
+// appliesNil reports whether applying opt dereferences a nil:
+// opt is a nil interface, a nil pointer, or a caller's own type that stands in for an option by embedding one that is.
+// It applies opt to target to find out, so that the language decides which embedded option such a type stands for.
+// target is a scratch value, and an error the option returns is left for the real application to report.
+// No code of the caller's runs here, as only the options package has an option's method.
+func appliesNil[T any](target T, opt options.Option[T]) (isNil bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(runtime.Error); !ok {
+				panic(r)
+			}
+			isNil = true
+		}
+	}()
+	_ = options.Apply(target, opt)
 
-	return ok && f == nil
+	return false
 }
 
 // extractEntry returns the index entry of the metric r resolves in one blob's index, as the set's readers find it,

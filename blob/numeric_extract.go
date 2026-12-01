@@ -100,10 +100,11 @@ func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numer
 // The output is encoded blobs, which DecodeBlobSet reads back in any order:
 // the metric's timestamps, values and tags come back in the order the blob has them, nothing sorted or removed.
 // Each output blob takes the blob's encodings, compression, byte order and layout,
-// and the first timestamp of its points as its start time (see WithExtractStartTime).
+// and the first timestamp of its points as its start time (see WithExtractStartTime),
+// moved one microsecond past the blob before it when it would not be later.
 //
 // With the blob's own encodings and byte order and all the metric's points in one output blob,
-// the columns are copied as they are, without encoding a point; see BlobSet.ExtractNumericMetric.
+// the columns are copied as they are where that is possible; see BlobSet.ExtractNumericMetric.
 //
 // An ID that two names of the blob share resolves to the first entry in index order, as Metric does.
 //
@@ -117,7 +118,9 @@ func resolveNumericExtractSource(blobs []NumericBlob, r setEntryResolver) (numer
 //   - [][]byte: The output blobs in the order of their points; nil on error
 //   - error: errs.ErrMetricNotFound if the blob does not hold the metric;
 //     errs.ErrInvalidNumOfDataPoints if pointsPerBlob is below ExtractSingleBlob, the metric has no points,
-//     an output blob would hold more points than its settings allow (MaxDataPoints),
+//     an output blob would hold more points than its settings allow
+//     (MaxDataPoints: a few thousand with the v1 layout; 2³²−1 with the v2 layout, 2³¹−1 on a 32-bit platform),
+//     the metric has more points than one call takes (math.MaxInt/16, which only a 32-bit platform can reach),
 //     or a column of the metric does not decode to its point count;
 //     errs.ErrInvalidExtractOption for a nil option, text encoder options, tags turned off over a blob with tags,
 //     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
@@ -168,11 +171,11 @@ func (b NumericBlob) ExtractMetricByName(metricName string, pointsPerBlob int, o
 // moved one microsecond past the blob before it when it would not be later.
 //
 // An output blob that is exactly one blob's points of the metric, in the encodings and byte order that blob has,
-// is written from the blob's columns as they are, without encoding a point.
-// ExtractPerSourceBlob gives every output blob such boundaries,
-// so it copies each blob whose encodings and byte order are the output's.
+// is written from the blob's columns as they are where that is possible, without encoding a point,
+// and is encoded where it is not; which of the two wrote a blob is not part of the contract.
+// ExtractPerSourceBlob gives every output blob such boundaries.
 // The columns are checked first, as for any output blob.
-// Such a blob keeps the tag column of a source blob that has tags, also when the metric's own tags are all empty,
+// A copied blob keeps the tag column of a source blob that has tags, also when the metric's own tags are all empty,
 // where an encoded blob leaves the column out; a reader gets the same points from either.
 //
 // The metric keeps the identity the set gives it:
@@ -191,7 +194,9 @@ func (b NumericBlob) ExtractMetricByName(metricName string, pointsPerBlob int, o
 //   - [][]byte: The output blobs in the order of their points; nil on error
 //   - error: errs.ErrMetricNotFound if no numeric blob of the set holds the metric;
 //     errs.ErrInvalidNumOfDataPoints if pointsPerBlob is below ExtractSingleBlob, the metric has no points,
-//     an output blob would hold more points than its settings allow (MaxDataPoints),
+//     an output blob would hold more points than its settings allow
+//     (MaxDataPoints: a few thousand with the v1 layout; 2³²−1 with the v2 layout, 2³¹−1 on a 32-bit platform),
+//     the metric has more points than one call takes (math.MaxInt/16, which only a 32-bit platform can reach),
 //     or a column of the metric does not decode to its point count;
 //     errs.ErrInvalidExtractOption for a nil option, text encoder options, tags turned off over a blob with tags,
 //     or a start time the header cannot store; otherwise the encoder's error for a blob it writes.
@@ -255,7 +260,8 @@ func (m *numericExtractMember) decodeInto(ts []int64, vals []float64, tags []str
 	b, entry := m.blob, m.entry
 	count := entry.Count
 
-	// A column may yield more than the count, as a shared timestamp group of another length does: count it, keep the count.
+	// A column may yield more than the count, as a shared timestamp group of another length does.
+	// The callbacks write no further than the count and keep counting, so that the check below sees the real length.
 	n := b.forEachTimestampsFromEntry(entry, 0, func(i int, v int64) bool {
 		if i < count {
 			ts[i] = v

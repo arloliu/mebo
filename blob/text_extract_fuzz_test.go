@@ -47,5 +47,29 @@ func FuzzExtractText(f *testing.F) {
 				require.Equal(t, want, textPoints(back.AllTexts(id)))
 			}
 		}
+
+		// By name, where the blob has names: the points are those the blob reads by that name.
+		if names := blob.MetricNames(); len(names) > 0 {
+			name := names[int(pick)%len(ids)]
+			if out, err := blob.ExtractMetricByName(name, pointsPerBlob); err == nil {
+				back, err := DecodeBlobSet(out...)
+				require.NoError(t, err)
+				require.Equal(t, textPoints(bs.AllTextsByName(name)), textPoints(back.AllTextsByName(name)))
+			}
+		}
+
+		// A set that holds the blob twice repeats every timestamp, which makes the start times be adjusted.
+		twice := NewBlobSet(nil, []TextBlob{blob, blob})
+		for _, mode := range []int{pointsPerBlob, ExtractPerSourceBlob} {
+			out, err := twice.ExtractTextMetric(id, mode)
+			if err != nil {
+				require.Nil(t, out)
+
+				continue
+			}
+			back, err := DecodeBlobSet(out...)
+			require.NoError(t, err)
+			require.Equal(t, textPoints(twice.AllTexts(id)), textPoints(back.AllTexts(id)))
+		}
 	})
 }
