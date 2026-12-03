@@ -52,17 +52,15 @@ func (m *MockCompressor) CompressTo(data []byte, writer io.Writer) (int, error) 
 }
 
 func (m *MockCompressor) EstimateCompressedSize(inputSize int) int {
-	switch m.compressionType { //nolint:revive // None and default intentionally use the uncompressed-size estimate.
-	case format.CompressionNone:
-		return inputSize
-	case format.CompressionLZ4, format.CompressionS2:
+	if m.compressionType == format.CompressionLZ4 || m.compressionType == format.CompressionS2 {
 		return int(float64(inputSize) * 0.75) // Conservative estimate
-	case format.CompressionZstd:
-		return int(float64(inputSize) * 0.50) // Conservative estimate
-	default:
-		// Default to no compression
-		return inputSize
 	}
+	if m.compressionType == format.CompressionZstd {
+		return int(float64(inputSize) * 0.50) // Conservative estimate
+	}
+
+	// No compression, and a type the mock does not know, keep the input size.
+	return inputSize
 }
 
 func (m *MockCompressor) Reset() {
@@ -108,15 +106,13 @@ func (m *MockDecompressor) DecompressTo(data []byte, writer io.Writer) (int, err
 }
 
 func (m *MockDecompressor) EstimateDecompressedSize(compressedData []byte) int {
-	// Mock implementation: assume 2x expansion ratio for compressed data
-	switch m.compressionType { //nolint:revive // Supported codecs and fallback intentionally share the conservative estimate.
-	case format.CompressionNone:
+	if m.compressionType == format.CompressionNone {
 		return len(compressedData)
-	case format.CompressionLZ4, format.CompressionS2, format.CompressionZstd:
-		return len(compressedData) * 2
-	default:
-		return len(compressedData) * 2
 	}
+
+	// Mock implementation: assume 2x expansion ratio for compressed data,
+	// also for a type the mock does not know.
+	return len(compressedData) * 2
 }
 
 func (m *MockDecompressor) Reset() {
