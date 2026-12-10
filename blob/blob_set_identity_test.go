@@ -448,6 +448,17 @@ func textTag(v string) string { return "tag-" + v }
 // Tags are enabled so the tag surfaces are assertable.
 func encodeNumericSeries(t *testing.T, start time.Time, opts []NumericEncoderOption, series ...numericSeries) NumericBlob {
 	t.Helper()
+	dec, err := NewNumericDecoder(encodeNumericSeriesData(t, start, opts, series...))
+	require.NoError(t, err)
+	blob, err := dec.Decode()
+	require.NoError(t, err)
+
+	return blob
+}
+
+// encodeNumericSeriesData is encodeNumericSeries before decoding: the encoded bytes.
+func encodeNumericSeriesData(t *testing.T, start time.Time, opts []NumericEncoderOption, series ...numericSeries) []byte {
+	t.Helper()
 	all := append([]NumericEncoderOption{WithMetricNames(), WithTagsEnabled(true)}, opts...)
 	enc, err := NewNumericEncoder(start, all...)
 	require.NoError(t, err)
@@ -461,7 +472,13 @@ func encodeNumericSeries(t *testing.T, start time.Time, opts []NumericEncoderOpt
 	data, err := enc.Finish()
 	require.NoError(t, err)
 
-	dec, err := NewNumericDecoder(data)
+	return data
+}
+
+// encodeTextSeries is encodeNumericSeries' text twin.
+func encodeTextSeries(t *testing.T, start time.Time, series ...textSeries) TextBlob {
+	t.Helper()
+	dec, err := NewTextDecoder(encodeTextSeriesData(t, start, series...))
 	require.NoError(t, err)
 	blob, err := dec.Decode()
 	require.NoError(t, err)
@@ -469,8 +486,8 @@ func encodeNumericSeries(t *testing.T, start time.Time, opts []NumericEncoderOpt
 	return blob
 }
 
-// encodeTextSeries is encodeNumericSeries' text twin.
-func encodeTextSeries(t *testing.T, start time.Time, series ...textSeries) TextBlob {
+// encodeTextSeriesData is encodeTextSeries before decoding: the encoded bytes.
+func encodeTextSeriesData(t *testing.T, start time.Time, series ...textSeries) []byte {
 	t.Helper()
 	enc, err := NewTextEncoder(start, WithTextTagsEnabled(true))
 	require.NoError(t, err)
@@ -484,12 +501,7 @@ func encodeTextSeries(t *testing.T, start time.Time, series ...textSeries) TextB
 	data, err := enc.Finish()
 	require.NoError(t, err)
 
-	dec, err := NewTextDecoder(data)
-	require.NoError(t, err)
-	blob, err := dec.Decode()
-	require.NoError(t, err)
-
-	return blob
+	return data
 }
 
 // encodeStrippedText is encodeStrippedNumeric's text twin, likewise keyed by cnH.
@@ -1378,4 +1390,282 @@ func pointAt[V, P any](
 
 		return build(ts, val, tag), tsOk
 	}
+}
+
+// encodeNamesFreeNumeric builds a numeric blob with no names payload, each series keyed
+// by hash.ID(name) — what a stripped or ID-only producer writes.
+func encodeNamesFreeNumeric(t *testing.T, start time.Time, series ...numericSeries) NumericBlob {
+	t.Helper()
+	enc, err := NewNumericEncoder(start, WithTagsEnabled(true))
+	require.NoError(t, err)
+	for _, s := range series {
+		require.NoError(t, enc.StartMetricID(hash.ID(s.name), len(s.vals)))
+		for i, v := range s.vals {
+			require.NoError(t, enc.AddDataPoint(start.UnixMicro()+int64(i)*1_000_000, v, numericTag(v)))
+		}
+		require.NoError(t, enc.EndMetric())
+	}
+	data, err := enc.Finish()
+	require.NoError(t, err)
+
+	dec, err := NewNumericDecoder(data)
+	require.NoError(t, err)
+	blob, err := dec.Decode()
+	require.NoError(t, err)
+	require.False(t, blob.HasMetricNames())
+
+	return blob
+}
+
+// encodeNamesFreeText is encodeNamesFreeNumeric's text twin.
+func encodeNamesFreeText(t *testing.T, start time.Time, series ...textSeries) TextBlob {
+	t.Helper()
+	enc, err := NewTextEncoder(start, WithoutMetricNames(), WithTextTagsEnabled(true))
+	require.NoError(t, err)
+	for _, s := range series {
+		require.NoError(t, enc.StartMetricID(hash.ID(s.name), len(s.vals)))
+		for i, v := range s.vals {
+			require.NoError(t, enc.AddDataPoint(start.UnixMicro()+int64(i)*1_000_000, v, textTag(v)))
+		}
+		require.NoError(t, enc.EndMetric())
+	}
+	data, err := enc.Finish()
+	require.NoError(t, err)
+
+	dec, err := NewTextDecoder(data)
+	require.NoError(t, err)
+	blob, err := dec.Decode()
+	require.NoError(t, err)
+
+	return blob
+}
+
+// TestBlobSet_MixedNamesNoCollision pins a set mixing names-bearing and names-free
+// members with NO collision, in both member orders:
+//   - x lives in both members: every ID- and name-keyed surface merges both windows.
+//   - y is named-only; z is names-free-only, so it counts as a metric but has no name.
+//   - the identity table stays nil (fast path), and the materialized set agrees.
+//
+// The named member covers [base, base+1s]; the names-free one starts at base+1h.
+func TestBlobSet_MixedNamesNoCollision(t *testing.T) {
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	later := base.Add(time.Hour)
+	idX, idY, idZ := hash.ID("x"), hash.ID("y"), hash.ID("z")
+	const durX = int64(3_600_000_000) // base → later, in microseconds
+
+	orders := map[string][2]int{"named first": {0, 1}, "names-free first": {1, 0}}
+
+	t.Run("numeric", func(t *testing.T) {
+		members := [2]NumericBlob{
+			encodeNumericSeries(t, base, nil, numericSeries{"x", []float64{1, 2}}, numericSeries{"y", []float64{5}}),
+			encodeNamesFreeNumeric(t, later, numericSeries{"x", []float64{3}}, numericSeries{"z", []float64{7, 8}}),
+		}
+		for name, o := range orders {
+			t.Run(name, func(t *testing.T) {
+				set, err := NewNumericBlobSet([]NumericBlob{members[o[0]], members[o[1]]})
+				require.NoError(t, err)
+				require.Nil(t, set.identity)
+
+				require.Equal(t, 3, set.MetricCount())
+				require.Equal(t, []uint64{idX, idY, idZ}, set.MetricIDs())
+				require.Equal(t, []string{"x", "y"}, set.MetricNames())
+				require.True(t, set.HasMetricID(idZ))
+
+				wantX := []float64{1, 2, 3}
+				require.Equal(t, wantX, collectNumericValues(set.AllValues(idX)))
+				require.Equal(t, wantX, collectNumericDataPointValues(set.All(idX)))
+				require.Len(t, collectSeq(set.AllTimestamps(idX)), 3)
+				require.Equal(t, []string{numericTag(1), numericTag(2), numericTag(3)}, collectSeq(set.AllTags(idX)))
+				require.Equal(t, 3, set.MetricLen(idX))
+				require.Equal(t, 3, set.MetricLenByName("x"))
+				require.Equal(t, durX, set.MetricDuration(idX))
+				require.Equal(t, durX, set.MetricDurationByName("x"))
+
+				var viaForEach, viaForEachByName []float64
+				set.ForEachValues(idX, func(_ int, v float64) bool { viaForEach = append(viaForEach, v); return true })
+				set.ForEachValuesByName("x", func(_ int, v float64) bool { viaForEachByName = append(viaForEachByName, v); return true })
+				require.Equal(t, wantX, viaForEach)
+				require.Equal(t, wantX, viaForEachByName)
+
+				v, ok := set.ValueAt(idX, 2)
+				require.True(t, ok)
+				require.Equal(t, 3.0, v)
+				ts, ok := set.TimestampAt(idX, 2)
+				require.True(t, ok)
+				require.Equal(t, later.UnixMicro(), ts)
+				tag, ok := set.TagAt(idX, 2)
+				require.True(t, ok)
+				require.Equal(t, numericTag(3), tag)
+
+				mmX, ok := set.MaterializeMetricByName("x")
+				require.True(t, ok)
+				require.Equal(t, wantX, mmX.Values)
+				mmY, ok := set.MaterializeMetricByName("y")
+				require.True(t, ok)
+				require.Equal(t, []float64{5}, mmY.Values)
+
+				// z has no stored name: ID access is exact, name access answers by hash.
+				require.Equal(t, []float64{7, 8}, collectNumericValues(set.AllValues(idZ)))
+				require.Equal(t, 2, set.MetricLenByName("z"))
+				mmZ, ok := set.MaterializeMetric(idZ)
+				require.True(t, ok)
+				require.Equal(t, []float64{7, 8}, mmZ.Values)
+
+				mat := set.Materialize()
+				require.Equal(t, 3, mat.MetricCount())
+				require.Equal(t, []string{"x", "y"}, mat.MetricNames())
+				require.Equal(t, 3, mat.DataPointCountByName("x"))
+				require.Equal(t, 2, mat.DataPointCount(idZ))
+				v, ok = mat.ValueAtByName("x", 2)
+				require.True(t, ok)
+				require.Equal(t, 3.0, v)
+			})
+		}
+	})
+
+	t.Run("text", func(t *testing.T) {
+		members := [2]TextBlob{
+			encodeTextSeries(t, base, textSeries{"x", []string{"x0", "x1"}}, textSeries{"y", []string{"y0"}}),
+			encodeNamesFreeText(t, later, textSeries{"x", []string{"x2"}}, textSeries{"z", []string{"z0", "z1"}}),
+		}
+		for name, o := range orders {
+			t.Run(name, func(t *testing.T) {
+				set, err := NewTextBlobSet([]TextBlob{members[o[0]], members[o[1]]})
+				require.NoError(t, err)
+				require.Nil(t, set.identity)
+
+				require.Equal(t, 3, set.MetricCount())
+				require.Equal(t, []uint64{idX, idY, idZ}, set.MetricIDs())
+				require.Equal(t, []string{"x", "y"}, set.MetricNames())
+				require.True(t, set.HasMetricID(idZ))
+
+				wantX := []string{"x0", "x1", "x2"}
+				wantTags := []string{textTag("x0"), textTag("x1"), textTag("x2")}
+				require.Equal(t, wantX, collectSeq(set.AllValues(idX)))
+				require.Equal(t, wantX, collectTextValues(set.All(idX)))
+				require.Equal(t, wantX, collectSeq(set.AllValuesByName("x")))
+				require.Equal(t, wantX, collectTextValues(set.AllByName("x")))
+				require.Len(t, collectSeq(set.AllTimestampsByName("x")), 3)
+				require.Equal(t, wantTags, collectSeq(set.AllTags(idX)))
+				require.Equal(t, wantTags, collectSeq(set.AllTagsByName("x")))
+				require.Equal(t, 3, set.MetricLen(idX))
+				require.Equal(t, 3, set.MetricLenByName("x"))
+				require.Equal(t, durX, set.MetricDuration(idX))
+				require.Equal(t, durX, set.MetricDurationByName("x"))
+
+				v, ok := set.ValueAt(idX, 2)
+				require.True(t, ok)
+				require.Equal(t, "x2", v)
+				ts, ok := set.TimestampAt(idX, 2)
+				require.True(t, ok)
+				require.Equal(t, later.UnixMicro(), ts)
+
+				mmX, ok := set.MaterializeMetricByName("x")
+				require.True(t, ok)
+				require.Equal(t, wantX, mmX.Values)
+
+				require.Equal(t, []string{"z0", "z1"}, collectSeq(set.AllValues(idZ)))
+				require.Equal(t, []string{"z0", "z1"}, collectSeq(set.AllValuesByName("z")))
+				require.Equal(t, 2, set.MetricLenByName("z"))
+
+				mat := set.Materialize()
+				require.Equal(t, 3, mat.MetricCount())
+				require.Equal(t, []string{"x", "y"}, mat.MetricNames())
+				require.Equal(t, 3, mat.DataPointCountByName("x"))
+				v, ok = mat.ValueAtByName("x", 2)
+				require.True(t, ok)
+				require.Equal(t, "x2", v)
+			})
+		}
+	})
+
+	// checkUnified asserts a BlobSet holding numeric x (named [1 2] at base, names-free
+	// [3] at later) and text t (named [t0] at base, names-free [t1 t2] at later).
+	checkUnified := func(t *testing.T, bs BlobSet) {
+		t.Helper()
+		require.Nil(t, bs.numericIdentity)
+		require.Nil(t, bs.textIdentity)
+
+		require.Equal(t, []float64{1, 2, 3}, collectNumericDataPointValues(bs.AllNumericsByName("x")))
+		require.Equal(t, []string{"t0", "t1", "t2"}, collectTextValues(bs.AllTextsByName("t")))
+		require.Len(t, collectSeq2(bs.AllTimestampsByName("x")), 3)
+		require.Equal(t, []string{textTag("t0"), textTag("t1"), textTag("t2")}, collectSeq2(bs.AllTagsByName("t")))
+		require.True(t, bs.IsNumericMetricByName("x"))
+		require.True(t, bs.IsTextMetricByName("t"))
+		require.Equal(t, 3, bs.MetricLenByName("x"))
+		require.Equal(t, 3, bs.MetricLenByName("t"))
+		require.Equal(t, durX, bs.MetricDurationByName("x"))
+
+		v, ok := bs.NumericValueAtByName("x", 2)
+		require.True(t, ok)
+		require.Equal(t, 3.0, v)
+		tv, ok := bs.TextValueAtByName("t", 0)
+		require.True(t, ok)
+		require.Equal(t, "t0", tv)
+		ts, ok := bs.TimestampAtByName("x", 2)
+		require.True(t, ok)
+		require.Equal(t, later.UnixMicro(), ts)
+		tag, ok := bs.TagAtByName("t", 2)
+		require.True(t, ok)
+		require.Equal(t, textTag("t2"), tag)
+
+		mmX, ok := bs.MaterializeNumericMetricByName("x")
+		require.True(t, ok)
+		require.Equal(t, []float64{1, 2, 3}, mmX.Values)
+		mmT, ok := bs.MaterializeTextMetricByName("t")
+		require.True(t, ok)
+		require.Equal(t, []string{"t0", "t1", "t2"}, mmT.Values)
+	}
+
+	t.Run("unified", func(t *testing.T) {
+		num := [2]NumericBlob{
+			encodeNumericSeries(t, base, nil, numericSeries{"x", []float64{1, 2}}),
+			encodeNamesFreeNumeric(t, later, numericSeries{"x", []float64{3}}),
+		}
+		txt := [2]TextBlob{
+			encodeTextSeries(t, base, textSeries{"t", []string{"t0"}}),
+			encodeNamesFreeText(t, later, textSeries{"t", []string{"t1", "t2"}}),
+		}
+		for name, o := range orders {
+			t.Run(name, func(t *testing.T) {
+				checkUnified(t, NewBlobSet([]NumericBlob{num[o[0]], num[o[1]]}, []TextBlob{txt[o[0]], txt[o[1]]}))
+			})
+		}
+	})
+
+	// decode feeds DecodeBlobSet the encoded bytes, the names-free members produced
+	// by StripMetricNames the way a storage layer would, in every input order.
+	t.Run("decode", func(t *testing.T) {
+		strip := func(t *testing.T, data []byte) []byte {
+			t.Helper()
+			out, stripped, err := StripMetricNames(nil, data)
+			require.NoError(t, err)
+			require.True(t, stripped)
+
+			return out
+		}
+		inputs := [][]byte{
+			encodeNumericSeriesData(t, base, nil, numericSeries{"x", []float64{1, 2}}),
+			strip(t, encodeNumericSeriesData(t, later, nil, numericSeries{"x", []float64{3}})),
+			encodeTextSeriesData(t, base, textSeries{"t", []string{"t0"}}),
+			strip(t, encodeTextSeriesData(t, later, textSeries{"t", []string{"t1", "t2"}})),
+		}
+		for name, perm := range map[string][]int{
+			"named first":      {0, 1, 2, 3},
+			"names-free first": {3, 1, 2, 0},
+			"interleaved":      {1, 2, 0, 3},
+		} {
+			t.Run(name, func(t *testing.T) {
+				args := make([][]byte, 0, len(perm))
+				for _, i := range perm {
+					args = append(args, inputs[i])
+				}
+				bs, err := DecodeBlobSet(args...)
+				require.NoError(t, err)
+				require.Len(t, bs.numericBlobs, 2)
+				require.Len(t, bs.textBlobs, 2)
+				checkUnified(t, bs)
+			})
+		}
+	})
 }
