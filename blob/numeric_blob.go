@@ -208,6 +208,9 @@ func (b NumericBlob) LenByName(metricName string) int {
 // If you only need one field, prefer AllTimestamps, AllValues, or AllTags,
 // as they avoid constructing the full NumericDataPoint for each iteration step.
 //
+// On a blob without tags, a metric that shares its timestamps with another one reads the timestamps decoded
+// when the blob was opened and decodes its values only, under the conditions ForEach names.
+//
 // Parameters:
 //   - metricID: The metric ID to iterate over.
 //
@@ -231,6 +234,7 @@ func (b NumericBlob) All(metricID uint64) iter.Seq2[int, NumericDataPoint] {
 
 // AllByName returns an iterator over (index, NumericDataPoint) for the given metric name.
 // The index starts from 0 and increments for each data point.
+// It walks the metric as All does.
 //
 // Parameters:
 //   - metricName: The metric name to look up.
@@ -551,8 +555,38 @@ func (b NumericBlob) allFromEntry(entry section.NumericIndexEntry) iter.Seq2[int
 		}
 	}
 
+	// A metric whose shared timestamps were decoded at open pairs its value column with them, as forEachFromEntry does,
+	// instead of decoding them again; pairsWithTimestamps holds the conditions.
+	if !b.HasTag() {
+		if ts := b.sharedTs.lookup(entry.TimestampOffset); ts != nil && b.pairsWithTimestamps(ts, valBytes, entry.Count) {
+			return b.allOverTimestamps(ts, valBytes, entry.Count)
+		}
+	}
+
 	// Return optimized iterator based on encoding types
 	return b.allDataPoints(tsBytes, valBytes, tagBytes, entry.Count)
+}
+
+// allOverTimestamps returns the iterator of forEachPointsOverTimestamps, for a column pairsWithTimestamps accepts.
+// ALP and ALP-RLE values are decoded here, once, into a slice the iterator owns, as allDataPointsMaterialized decodes them:
+// every walk yields the same values whatever the decode pool holds, and a column cut in memory faults here, not in a walk.
+// The other iterators capture the blob's base and the two columns, not the whole NumericBlob, and decode on every walk.
+func (b NumericBlob) allOverTimestamps(ts []int64, valBytes []byte, count int) iter.Seq2[int, NumericDataPoint] {
+	if enc := b.ValueEncoding(); enc == format.TypeALP || enc == format.TypeALPRLE {
+		vals := make([]float64, count)
+		vals = vals[:b.decodeValuesSlice(valBytes, count, vals)]
+		ts = ts[:len(vals)]
+
+		return func(yield func(int, NumericDataPoint) bool) {
+			forEachDecoded(ts, vals, yield)
+		}
+	}
+
+	base := b.blobBase
+
+	return func(yield func(int, NumericDataPoint) bool) {
+		NumericBlob{blobBase: base}.forEachPointsOverTimestamps(ts, valBytes, count, yield)
+	}
 }
 
 // allTimestampsFromEntry returns an iterator over all timestamps for the given entry.

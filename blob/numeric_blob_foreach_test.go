@@ -3,6 +3,7 @@ package blob
 import (
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"math"
 	"math/rand"
 	"os"
@@ -603,6 +604,10 @@ type pointWalk struct {
 // It is 0 outside the tests that call zeroPointWalkPools.
 var pointWalkPoolPoints int
 
+// pointWalkPoolFill is the value recordPointWalk leaves in those elements:
+// zero, except while a test checks that a walk does not yield what an earlier one left in the pool.
+var pointWalkPoolFill float64
+
 // pointWalkFunc is a point walk waiting for its callback.
 type pointWalkFunc func(yield func(int, NumericDataPoint) bool)
 
@@ -660,8 +665,9 @@ func recordPointWalk(stopAt int, walk pointWalkFunc) (w pointWalk) {
 	if pointWalkPoolPoints > 0 {
 		// Two buffers are every buffer the pool can hold here: a walk takes one, and these two calls are the only other user.
 		first, second := pool.GetDecodeFloat64Slice(pointWalkPoolPoints), pool.GetDecodeFloat64Slice(pointWalkPoolPoints)
-		clear(*first)
-		clear(*second)
+		for i := range *first {
+			(*first)[i], (*second)[i] = pointWalkPoolFill, pointWalkPoolFill
+		}
 		pool.PutDecodeFloat64Slice(first)
 		pool.PutDecodeFloat64Slice(second)
 	}
@@ -772,6 +778,7 @@ func referenceForEachFromEntry(b NumericBlob, entry section.NumericIndexEntry, y
 // requireBlobPointWalksAgree compares ForEach and ForEachByName on one metric with the reference walk of its entry,
 // for a full walk and for a stop at the first, a middle and the last point,
 // and checks that both report the metric as found.
+// The iterators of All and AllByName are compared with the reference iterator; see requireAllPointWalksAgree.
 func requireBlobPointWalksAgree(t *testing.T, fixture string, b NumericBlob, name string) {
 	t.Helper()
 	byName, ok := b.lookupMetricEntry(name)
@@ -806,6 +813,84 @@ func requireBlobPointWalksAgree(t *testing.T, fixture string, b NumericBlob, nam
 			}
 		}
 	}
+	requireAllPointWalksAgree(t, fixture, b, name)
+}
+
+// referenceAllFromEntry is allFromEntry as it was before it paired a value column with decoded timestamps:
+// the range checks, then the iterator of the encoding dispatch.
+// It stays as it was written, so that the comparison is against a fixed iterator.
+func referenceAllFromEntry(b NumericBlob, entry section.NumericIndexEntry) iter.Seq2[int, NumericDataPoint] {
+	if entry.Count == 0 {
+		return func(yield func(int, NumericDataPoint) bool) {}
+	}
+
+	tsBytes, tsOk := safeSlice(b.tsPayload, entry.TimestampOffset, entry.TimestampLength)
+	valBytes, valOk := safeSlice(b.valPayload, entry.ValueOffset, entry.ValueLength)
+	if !tsOk || !valOk {
+		return func(yield func(int, NumericDataPoint) bool) {}
+	}
+
+	var tagBytes []byte
+	if b.HasTag() && len(b.tagPayload) > 0 {
+		var tagOk bool
+		tagBytes, tagOk = safeSlice(b.tagPayload, entry.TagOffset, entry.TagLength)
+		if !tagOk {
+			return func(yield func(int, NumericDataPoint) bool) {}
+		}
+	}
+
+	return b.allDataPoints(tsBytes, valBytes, tagBytes, entry.Count)
+}
+
+// requireAllPointWalksAgree compares the iterators of All and AllByName on one metric with the reference iterator of its entry.
+func requireAllPointWalksAgree(t *testing.T, fixture string, b NumericBlob, name string) {
+	t.Helper()
+	byName, ok := b.lookupMetricEntry(name)
+	if !ok {
+		t.Fatalf("%s: the blob does not hold metric %q", fixture, name)
+	}
+	id := byName.MetricID
+	byID, _ := b.index.GetByID(id)
+	requireSamePointIterator(t, fixture+" "+name+" All",
+		func() iter.Seq2[int, NumericDataPoint] { return referenceAllFromEntry(b, byID) },
+		func() iter.Seq2[int, NumericDataPoint] { return b.All(id) })
+	requireSamePointIterator(t, fixture+" "+name+" AllByName",
+		func() iter.Seq2[int, NumericDataPoint] { return referenceAllFromEntry(b, byName) },
+		func() iter.Seq2[int, NumericDataPoint] { return b.AllByName(name) })
+}
+
+// requireSamePointIterator compares an iterator of All with the reference iterator of the same entry.
+// Building each must fault alike; one iterator of each, built once, is then ranged in full and once per stop,
+// so what an iterator decodes when it is built and what it decodes on a walk are compared apart,
+// and so are the later walks of one iterator.
+func requireSamePointIterator(t *testing.T, where string, reference, build func() iter.Seq2[int, NumericDataPoint]) {
+	t.Helper()
+	want, wantFault := buildPointIterator(reference)
+	got, gotFault := buildPointIterator(build)
+	if wantFault != gotFault {
+		t.Fatalf("%s: building the iterator faults with %q, want %q", where, gotFault, wantFault)
+	}
+	if wantFault != "" {
+		return
+	}
+	stops := []int{0}
+	for i := 0; i < len(stops); i++ {
+		walk := requireSamePointWalk(t, where, stops[i], pointWalkFunc(want), pointWalkFunc(got))
+		if i == 0 {
+			stops = pointWalkStops(len(walk.calls))
+		}
+	}
+}
+
+// buildPointIterator returns the iterator build makes, or what build panicked with.
+func buildPointIterator(build func() iter.Seq2[int, NumericDataPoint]) (seq iter.Seq2[int, NumericDataPoint], fault string) {
+	defer func() {
+		if r := recover(); r != nil {
+			fault = fmt.Sprint(r)
+		}
+	}()
+
+	return build(), ""
 }
 
 // requirePointWalksAgree checks the point walks of one metric of b:
@@ -1484,7 +1569,7 @@ func TestNumericBlob_ForEachCutValueColumns(t *testing.T) {
 // A walk that reads the cut bytes ends where they do,
 // or, on Raw timestamps beside Raw, Gorilla or Chimp values, yields every point with timestamps that are not the stored ones.
 // A walk the callback stops at the first, a middle or the last point makes the same calls up to the stop.
-// All and AllByName keep decoding the timestamp bytes.
+// The iterators of All and AllByName pair the value column with the decoded timestamps as well.
 // No stored blob reaches this state, because the decoded timestamps come from those bytes.
 func TestNumericBlob_ForEachReadsDecodedTimestampsWhenBytesAreCut(t *testing.T) {
 	const points = 21
@@ -1662,8 +1747,13 @@ func TestNumericBlob_ForEachReadsDecodedTimestampsWhenBytesAreCut(t *testing.T) 
 					require.Len(t, previous.calls, previousPoints, "%s: points of the walk as it was", w.entryPoint)
 					require.NotEmpty(t, diffPointWalks(want, previous), "%s: the walk as it was against the uncut metric", w.entryPoint)
 					if w.all != nil {
-						// All keeps decoding the timestamp bytes, so it yields what the walk as it was yields.
-						require.Empty(t, diffPointWalks(previous, recordPointWalk(0, w.all)), "%s: All against the walk as it was", w.entryPoint)
+						// The iterator reads the decoded timestamps too, on every walk of it.
+						require.Empty(t, diffPointWalks(want, recordPointWalk(0, w.all)), "%s: All against the uncut metric", w.entryPoint)
+						for _, stop := range pointWalkStops(points)[1:] {
+							stopped := pointWalk{calls: want.calls[:stop], end: pointWalkStopped}
+							require.Empty(t, diffPointWalks(stopped, recordPointWalk(stop, w.all)),
+								"%s stopped at call %d: All against the uncut metric", w.entryPoint, stop)
+						}
 					}
 				}
 			})
@@ -1829,12 +1919,16 @@ func alpColumnCuts(tb testing.TB, column []byte, count int, engine endian.Endian
 // at the largest column the decode pool keeps a buffer for and at one point more, beside a complete shared group.
 // Each layout is cut inside its header, its packed values and its exception sidecar,
 // and the runs layout inside its nested column too.
-// The encoding dispatch decodes the whole value column before the first callback, so it faults before any call;
-// past the pool's limit the value loop streams instead and calls back before it reaches the fault,
-// which is why a walk pairs the value column with decoded timestamps only up to that limit.
+// The encoding dispatch decodes the whole value column before the first callback, so it faults before any call,
+// and so does the walk that pairs the column with decoded timestamps, up to that limit; a longer column is the dispatch's.
+// The value loop of ForEachValues streams past the limit instead and calls back before it reaches the fault,
+// so a point walk must not be built on it there.
+// The iterators of All are compared once more over a pool that holds another value than zero:
+// they own the values they decode, so what an earlier walk left in the pool must not reach them.
 func TestNumericBlob_ForEachCutALPColumns(t *testing.T) {
 	limit := pool.MaxPooledDecodeFloat64s
 	zeroPointWalkPools(t, limit)
+	t.Cleanup(func() { pointWalkPoolFill = 0 })
 	for _, series := range alpCutSeries() {
 		for _, points := range []int{limit, limit + 1} {
 			t.Run(fmt.Sprintf("%s/%d", series.name, points), func(t *testing.T) {
@@ -1870,6 +1964,9 @@ func TestNumericBlob_ForEachCutALPColumns(t *testing.T) {
 						fixture := fmt.Sprintf("%s %s value bytes kept=%d clamped=%t", spec, series.name, cut, clamp)
 						crafted := cutPointWalkValues(blob, ord, cut, clamp)
 						requireBlobPointWalksAgree(t, fixture, crafted, name)
+						pointWalkPoolFill = 7
+						requireAllPointWalksAgree(t, fixture+" over a used pool", crafted, name)
+						pointWalkPoolFill = 0
 						h, ok := crafted.MetricByName(name)
 						require.True(t, ok)
 						requireHandlePointWalksAgree(t, fixture+" handle", &h, false)
@@ -2339,8 +2436,9 @@ func TestNumericBlob_CutColumnsAreRejectedAtDecode(t *testing.T) {
 
 // TestNumericBlob_ForEachOverSharedTimestampsAllocatesNothing pins the allocations of the walks
 // that pair a value column with shared timestamps:
-// none for Gorilla and Chimp values,
-// and none for ALP and ALP-RLE values once the decode pool holds a buffer, up to the largest column it keeps one for.
+// none for Gorilla and Chimp values, which decode point by point at any length,
+// one point past the decode pool's limit included, where a column decoded whole would cost a slice,
+// and none for ALP and ALP-RLE values once the pool holds a buffer, up to the largest column it keeps one for.
 // The callback is a literal built inside the measured function and captures a local,
 // so a callback that escaped would count.
 func TestNumericBlob_ForEachOverSharedTimestampsAllocatesNothing(t *testing.T) {
@@ -2349,7 +2447,11 @@ func TestNumericBlob_ForEachOverSharedTimestampsAllocatesNothing(t *testing.T) {
 	}
 	for _, tsEnc := range pointWalkTimestampEncodings {
 		for _, valEnc := range []format.EncodingType{format.TypeGorilla, format.TypeChimp, format.TypeALP, format.TypeALPRLE} {
-			for _, points := range []int{37, pool.MaxPooledDecodeFloat64s} {
+			sizes := []int{37, pool.MaxPooledDecodeFloat64s}
+			if valEnc == format.TypeGorilla || valEnc == format.TypeChimp {
+				sizes = append(sizes, pool.MaxPooledDecodeFloat64s+1)
+			}
+			for _, points := range sizes {
 				spec := pointWalkSpec{tsEnc: tsEnc, valEnc: valEnc, shared: true, metrics: 2, points: points}
 				_, blob, names := buildPointWalkBlob(t, spec)
 				name := names[0]
@@ -2372,5 +2474,113 @@ func TestNumericBlob_ForEachOverSharedTimestampsAllocatesNothing(t *testing.T) {
 				require.NotZero(t, sink)
 			}
 		}
+	}
+}
+
+// TestNumericBlob_AllOverSharedTimestampsAllocatesNoMore pins that the iterators of All and AllByName
+// allocate no more on a metric that shares its timestamps than on one that does not, once the decode pool holds a buffer:
+// the iterator of a shared metric captures the blob's base and its columns,
+// or for ALP and ALP-RLE values the one slice it decodes them into, where the iterator of an unshared one decodes two.
+func TestNumericBlob_AllOverSharedTimestampsAllocatesNoMore(t *testing.T) {
+	if raceEnabled {
+		t.Skip("race detector adds allocations")
+	}
+	for _, valEnc := range pointWalkValueEncodings {
+		for _, points := range []int{37, 150} {
+			var allocs [2][2]float64 // by shared, then All and AllByName
+			for i, shared := range []bool{false, true} {
+				spec := pointWalkSpec{tsEnc: format.TypeDeltaPacked, valEnc: valEnc, shared: shared, metrics: 2, points: points}
+				_, blob, names := buildPointWalkBlob(t, spec)
+				name := names[0]
+				id := hash.ID(name)
+				requirePointWalkGroup(t, spec.String(), blob, name, shared)
+
+				var sink float64
+				allocs[i][0] = testing.AllocsPerRun(20, func() {
+					for _, dp := range blob.All(id) {
+						sink += dp.Val + float64(dp.Ts)
+					}
+				})
+				allocs[i][1] = testing.AllocsPerRun(20, func() {
+					for _, dp := range blob.AllByName(name) {
+						sink += dp.Val + float64(dp.Ts)
+					}
+				})
+				require.NotZero(t, sink)
+			}
+			require.LessOrEqualf(t, allocs[1][0], allocs[0][0], "%s, %d points: All on shared timestamps", valEnc, points)
+			require.LessOrEqualf(t, allocs[1][1], allocs[0][1], "%s, %d points: AllByName on shared timestamps", valEnc, points)
+		}
+	}
+}
+
+// TestNumericBlob_AllOverSharedTimestampsCanBeRangedAgain pins what an iterator of All may be used for
+// when it pairs a value column with shared timestamps: a walk nested in another walk of the same iterator,
+// a walk after one whose loop body panicked, which must reach the caller, and walks from several goroutines at once.
+// Every walk yields what the reference iterator yields, on values that hold NaN payloads, an infinity and a negative zero.
+func TestNumericBlob_AllOverSharedTimestampsCanBeRangedAgain(t *testing.T) {
+	for _, valEnc := range pointWalkValueEncodings {
+		t.Run(valEnc.String(), func(t *testing.T) {
+			spec := pointWalkSpec{tsEnc: format.TypeDeltaPacked, valEnc: valEnc, shared: true, metrics: 2, points: 37}
+			data, names := encodePointWalkBlob(t, spec, func(m int) ([]int64, []float64, []string) {
+				ts, vals, _ := pointWalkSeries(spec.points, m, true)
+				vals[5], vals[6] = math.Float64frombits(0x7ff8000000000001), math.Copysign(0, -1)
+				vals[7], vals[8] = math.Float64frombits(0xfff0000000000001), math.Inf(-1)
+
+				return ts, vals, nil
+			})
+			blob, err := decodePointWalkBlob(data)
+			require.NoError(t, err)
+			name := names[0]
+			requirePointWalkGroup(t, spec.String(), blob, name, true)
+			entry, ok := blob.lookupMetricEntry(name)
+			require.True(t, ok)
+			want := recordPointWalk(0, pointWalkFunc(referenceAllFromEntry(blob, entry)))
+			require.Len(t, want.calls, spec.points)
+			seq := pointWalkFunc(blob.AllByName(name))
+
+			outer := recordPointWalk(0, func(yield func(int, NumericDataPoint) bool) {
+				seq(func(i int, dp NumericDataPoint) bool {
+					require.Empty(t, diffPointWalks(want, recordPointWalk(0, seq)), "nested in step %d of a walk of the same iterator", i)
+
+					return yield(i, dp)
+				})
+			})
+			require.Empty(t, diffPointWalks(want, outer), "the walk the nested ones ran in")
+
+			require.PanicsWithValue(t, "loop body", func() {
+				seq(func(i int, _ NumericDataPoint) bool {
+					if i == 3 {
+						panic("loop body")
+					}
+
+					return true
+				})
+			})
+			require.Empty(t, diffPointWalks(want, recordPointWalk(0, seq)), "after a loop body that panicked")
+
+			// Every goroutine stops in its first callback until all of them are inside a walk of seq.
+			var wg, inside sync.WaitGroup
+			diffs := make([]string, 8)
+			inside.Add(len(diffs))
+			for g := range diffs {
+				wg.Go(func() {
+					diffs[g] = diffPointWalks(want, recordPointWalk(0, func(yield func(int, NumericDataPoint) bool) {
+						seq(func(i int, dp NumericDataPoint) bool {
+							if i == 0 {
+								inside.Done()
+								inside.Wait()
+							}
+
+							return yield(i, dp)
+						})
+					}))
+				})
+			}
+			wg.Wait()
+			for g, diff := range diffs {
+				require.Empty(t, diff, "goroutine %d", g)
+			}
+		})
 	}
 }
