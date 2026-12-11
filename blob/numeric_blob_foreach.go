@@ -115,6 +115,7 @@ func (b NumericBlob) ForEachByName(metricName string, yield func(idx int, dp Num
 // When the entry's shared timestamps were decoded at open,
 // it pairs the value column with them instead of decoding them again;
 // see forEachPointsOverTimestamps for when it can.
+// allFromEntry pairs the same way; keep the two in sync.
 func (b NumericBlob) forEachFromEntry(entry section.NumericIndexEntry, yield func(int, NumericDataPoint) bool) {
 	if entry.Count == 0 {
 		return
@@ -156,46 +157,149 @@ func (b NumericBlob) forEachFromEntry(entry section.NumericIndexEntry, yield fun
 //
 // It reads ts and never the timestamp bytes,
 // so it stands for forEachDataPoint only while ts is what those bytes decode to, which decoding guarantees.
-// Under that premise it walks only when the outcome is the one forEachDataPoint has on the same bytes:
+// Under that premise it walks only when the outcome is the one forEachDataPoint has on the same bytes;
+// pairsWithTimestamps holds the conditions.
+//
+// Gorilla and Chimp values decode point by point, in loops that call yield themselves:
+// no decode of the whole column comes before the first callback, and a walk yield stops decodes nothing more.
+// Whether decoding such a column whole and zipping it afterwards would be faster depends on what yield does:
+// it measured faster under a yield that only reads or copies the point, and slower under one that keeps running totals.
+// An ALP or ALP-RLE column is decoded whole before the first callback, as forEachDataPoint decodes it:
+// forEachValueColumn decodes it into a pooled buffer and zips it with ts.
+// Raw values in the host's byte order are read in place, one load per point;
+// in the other byte order forEachValuesBytes reads them, through one more callback.
+//
+// It writes nothing a caller sees, and yield stays on the caller's stack: every loop is called by name.
+func (b NumericBlob) forEachPointsOverTimestamps(ts []int64, valBytes []byte, count int, yield func(int, NumericDataPoint) bool) bool {
+	if !b.pairsWithTimestamps(ts, valBytes, count) {
+		return false
+	}
+
+	switch b.ValueEncoding() {
+	case format.TypeGorilla:
+		forEachGorillaOverTimestamps(ts, valBytes, yield)
+	case format.TypeChimp:
+		forEachChimpOverTimestamps(ts, valBytes, yield)
+	case format.TypeALP, format.TypeALPRLE:
+		b.forEachValueColumn(ts, valBytes, yield)
+	case format.TypeRaw:
+		if b.sameByteOrder {
+			forEachRawNativeOverTimestamps(b.Engine(), ts, valBytes, yield)
+			break
+		}
+		b.forEachValuesBytes(valBytes, count, 0, func(i int, val float64) bool {
+			return yield(i, NumericDataPoint{Ts: ts[i], Val: val})
+		})
+	case format.TypeDelta, format.TypeDeltaPacked:
+		// Timestamp-only encodings, which pairsWithTimestamps does not accept.
+		fallthrough
+	default:
+	}
+
+	return true
+}
+
+// pairsWithTimestamps reports whether forEachPointsOverTimestamps pairs a value column with ts:
+// whether that walk has the outcome forEachDataPoint has on the same bytes.
 //   - The blob has no tags.
 //   - ts holds exactly count timestamps, which the timestamp loops of forEachDataPoint then yield as well.
 //   - Gorilla and Chimp values need nothing more: both walks end where the value stream does.
-//   - ALP and ALP-RLE values need a column within the decode pool's limit.
-//     forEachDataPoint decodes the whole value column before the first callback, and so does forEachValuesBytes up to that limit;
-//     past it forEachValuesBytes streams, and would call back before it met a fault in a column shortened in memory.
+//   - ALP and ALP-RLE values need a column within the decode pool's limit, which the paired walk decodes into a pooled buffer.
+//     Like forEachDataPoint it decodes the whole value column before the first callback,
+//     so a column shortened in memory faults before any call in both;
+//     a longer column is left to forEachDataPoint, which decodes both columns into slices of its own.
 //   - Raw values need a range of exactly count*8 bytes.
 //     forEachDataPoint reads each value by index and yields count points whatever the range holds,
 //     while forEachValuesBytes yields nothing for a shorter range.
-//
-// It writes nothing, and yield stays on the caller's stack: forEachValuesBytes calls its loops by name.
-func (b NumericBlob) forEachPointsOverTimestamps(ts []int64, valBytes []byte, count int, yield func(int, NumericDataPoint) bool) bool {
+func (b blobBase) pairsWithTimestamps(ts []int64, valBytes []byte, count int) bool {
 	if b.HasTag() || len(ts) != count {
 		return false
 	}
 
 	switch b.ValueEncoding() {
 	case format.TypeGorilla, format.TypeChimp:
-		// Nothing more to check.
+		return true
 	case format.TypeALP, format.TypeALPRLE:
-		if count > pool.MaxPooledDecodeFloat64s {
-			return false
-		}
+		return count <= pool.MaxPooledDecodeFloat64s
 	case format.TypeRaw:
-		if len(valBytes)/8 != count || len(valBytes)%8 != 0 {
-			return false
-		}
+		return len(valBytes)/8 == count && len(valBytes)%8 == 0
 	case format.TypeDelta, format.TypeDeltaPacked:
 		// Timestamp-only encodings: header validation rejects them as value encodings.
 		fallthrough
 	default:
 		return false
 	}
+}
 
-	b.forEachValuesBytes(valBytes, count, 0, func(i int, val float64) bool {
-		return yield(i, NumericDataPoint{Ts: ts[i], Val: val})
-	})
+// forEachGorillaOverTimestamps decodes a Gorilla column point by point and pairs each value with its timestamp,
+// so yield is the only indirect call per point; the walk ends where the value stream does.
+// Like forEachDeltaGorilla it must stay a static package-level function.
+func forEachGorillaOverTimestamps(ts []int64, valBytes []byte, yield func(int, NumericDataPoint) bool) {
+	val, ok := ienc.NewGorillaValState(valBytes)
+	if !ok || len(ts) == 0 {
+		return
+	}
 
-	return true
+	if !yield(0, NumericDataPoint{Ts: ts[0], Val: val.Val()}) {
+		return
+	}
+
+	for i := 1; i < len(ts); i++ {
+		if !val.Next() {
+			return
+		}
+
+		if !yield(i, NumericDataPoint{Ts: ts[i], Val: val.Val()}) {
+			return
+		}
+	}
+}
+
+// forEachChimpOverTimestamps is forEachGorillaOverTimestamps for a Chimp column.
+func forEachChimpOverTimestamps(ts []int64, valBytes []byte, yield func(int, NumericDataPoint) bool) {
+	val, ok := ienc.NewChimpValState(valBytes)
+	if !ok || len(ts) == 0 {
+		return
+	}
+
+	if !yield(0, NumericDataPoint{Ts: ts[0], Val: val.Val()}) {
+		return
+	}
+
+	for i := 1; i < len(ts); i++ {
+		if !val.Next() {
+			return
+		}
+
+		if !yield(i, NumericDataPoint{Ts: ts[i], Val: val.Val()}) {
+			return
+		}
+	}
+}
+
+// forEachRawNativeOverTimestamps pairs each timestamp with the Raw value at its index,
+// one inlined load in the host's byte order, as forEachDeltaPackedRawNative reads it.
+// The caller has checked that valBytes holds exactly len(ts) values.
+func forEachRawNativeOverTimestamps(engine endian.EndianEngine, ts []int64, valBytes []byte, yield func(int, NumericDataPoint) bool) {
+	valDec := ienc.NewNumericRawUnsafeDecoder(engine)
+	for i, t := range ts {
+		val, _ := valDec.At(valBytes, i, len(ts))
+		if !yield(i, NumericDataPoint{Ts: t, Val: val}) {
+			return
+		}
+	}
+}
+
+// forEachValueColumn decodes an ALP or ALP-RLE column of len(ts) values, at most pool.MaxPooledDecodeFloat64s,
+// into a pooled buffer and zips it with ts.
+// yield receives points, never the buffer, and the deferred Put runs only after the last callback returns,
+// so a yield that walks again or panics never sees its buffer reused.
+func (b NumericBlob) forEachValueColumn(ts []int64, valBytes []byte, yield func(int, NumericDataPoint) bool) {
+	ptr := pool.GetDecodeFloat64Slice(len(ts))
+	defer pool.PutDecodeFloat64Slice(ptr)
+
+	vals := (*ptr)[:b.decodeValuesSlice(valBytes, len(ts), *ptr)]
+	forEachDecoded(ts[:len(vals)], vals, yield)
 }
 
 // forEachDataPoint calls the static loop of the blob's encoding pair with yield.
