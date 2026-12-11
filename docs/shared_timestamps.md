@@ -59,7 +59,10 @@ If no sharing is detected (all metrics have unique timestamps), no table is writ
    one group per offset, which the blob keeps and looks up by offset
 5. `TimestampAt`, `AllTimestamps`, `ForEachTimestamps`, `Materialize`/`MaterializeMetric` (on the blob or a `NumericBlobSet`)
    and the `NumericMetric` handle read the group instead of re-decoding, so `TimestampAt` on a grouped metric is O(1);
-   `All` and `ForEach` decode the canonical timestamp bytes alongside the values
+   `All` and `ForEach` read it too on a blob without tags and decode the values only,
+   when the group holds exactly the metric's point count
+   and the values are not ALP or ALP-RLE in a column of more than 8192 points, nor Raw in a range of another size;
+   otherwise, and on a blob with tags, they decode the canonical timestamp bytes alongside the values
 6. A metric whose timestamp sequence is unique in the blob has no group:
    its `TimestampAt` still walks its Delta or DeltaPacked column from the start (O(index)),
    and `NumericMetric.TimestampAccess()` reports it as `AccessSequential`
