@@ -986,27 +986,30 @@ func (e *NumericEncoder) sortEntriesByMetricID(rawTs, rawVal, rawTag []byte) (so
 		}
 	}
 
-	// Step 2: Sort entries (and abs offsets) together by MetricID
-	// Build a permutation index, sort it, then apply
-	perm := make([]int, n)
-	for i := range n {
-		perm[i] = i
+	// Step 2: Order the entries by MetricID.
+	// Two names with one hash give two entries one MetricID, and a lookup resolves to the first of them,
+	// so entries with one MetricID must keep the order they were added in.
+	// The entry's position is the second sort key, which gives that order with any sort.
+	type sortKey struct {
+		id  uint64
+		pos int
 	}
-	// Stable sort so that for a colliding pair (equal MetricID) the "first
-	// entry" — the one lookups resolve to — is deterministically insertion
-	// order, stable across Go toolchains. perm is initialised in ascending
-	// original index, so a stable sort keyed on MetricID alone preserves
-	// insertion order within equal-ID runs.
-	slices.SortStableFunc(perm, func(a, b int) int {
-		return cmp.Compare(e.indexEntries[a].MetricID, e.indexEntries[b].MetricID)
+
+	keys := make([]sortKey, n)
+	for i := range n {
+		keys[i] = sortKey{id: e.indexEntries[i].MetricID, pos: i}
+	}
+	slices.SortFunc(keys, func(a, b sortKey) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.pos, b.pos)
 	})
 
-	// Apply permutation to entries and abs
 	sortedEntries := make([]section.NumericIndexEntry, n)
-	sortedAbs := make([]absEntry, n)
-	for i, orig := range perm {
-		sortedEntries[i] = e.indexEntries[orig]
-		sortedAbs[i] = abs[orig]
+	for i, key := range keys {
+		sortedEntries[i] = e.indexEntries[key.pos]
 	}
 
 	// Permute the metric-names payload with the same permutation so names
@@ -1022,8 +1025,8 @@ func (e *NumericEncoder) sortEntriesByMetricID(rawTs, rawVal, rawTag []byte) (so
 	// cannot silently ship as corrupt output.
 	if len(e.metricNames) > 0 {
 		sortedNames := make([]string, n)
-		for i, orig := range perm {
-			sortedNames[i] = e.metricNames[orig]
+		for i, key := range keys {
+			sortedNames[i] = e.metricNames[key.pos]
 		}
 		copy(e.metricNames, sortedNames)
 	}
@@ -1037,16 +1040,17 @@ func (e *NumericEncoder) sortEntriesByMetricID(rawTs, rawVal, rawTag []byte) (so
 	}
 
 	var tsPos, valPos, tagPos int
-	for i := range n {
-		copy(newTs[tsPos:], rawTs[sortedAbs[i].tsOff:sortedAbs[i].tsOff+sortedAbs[i].tsLen])
-		copy(newVal[valPos:], rawVal[sortedAbs[i].valOff:sortedAbs[i].valOff+sortedAbs[i].valLen])
+	for _, key := range keys {
+		src := &abs[key.pos]
+		copy(newTs[tsPos:], rawTs[src.tsOff:src.tsOff+src.tsLen])
+		copy(newVal[valPos:], rawVal[src.valOff:src.valOff+src.valLen])
 		if len(rawTag) > 0 {
-			copy(newTag[tagPos:], rawTag[sortedAbs[i].tagOff:sortedAbs[i].tagOff+sortedAbs[i].tagLen])
+			copy(newTag[tagPos:], rawTag[src.tagOff:src.tagOff+src.tagLen])
 		}
 
-		tsPos += sortedAbs[i].tsLen
-		valPos += sortedAbs[i].valLen
-		tagPos += sortedAbs[i].tagLen
+		tsPos += src.tsLen
+		valPos += src.valLen
+		tagPos += src.tagLen
 	}
 
 	// Step 4: Compute new sequential deltas.
@@ -1059,9 +1063,10 @@ func (e *NumericEncoder) sortEntriesByMetricID(rawTs, rawVal, rawTag []byte) (so
 			sortedEntries[i].ValueOffset = 0
 			sortedEntries[i].TagOffset = 0
 		} else {
-			sortedEntries[i].TimestampOffset = sortedAbs[i-1].tsLen
-			sortedEntries[i].ValueOffset = sortedAbs[i-1].valLen
-			sortedEntries[i].TagOffset = sortedAbs[i-1].tagLen
+			prev := &abs[keys[i-1].pos]
+			sortedEntries[i].TimestampOffset = prev.tsLen
+			sortedEntries[i].ValueOffset = prev.valLen
+			sortedEntries[i].TagOffset = prev.tagLen
 		}
 	}
 
