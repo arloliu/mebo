@@ -208,11 +208,14 @@ func chimpGroupBenchCensus(b *testing.B, groups []chimpGroupBenchGroup) (untaken
 // The share only says how a cell was built.
 // What a cell holds is in the three figures it reports, all over the values after the first of every column:
 // untaken/value, untaken-lanes/group, and handed-off/value, the part the scalar loop decoded after the kernel left.
+//
+// Every row logs the kernel of its process (chimpGroupLogKernel).
 func BenchmarkChimpGroup(b *testing.B) {
 	b.Run("mix", func(b *testing.B) {
 		groups := chimpGroupBenchMix(b)
 		b.Run("kernel", func(b *testing.B) {
 			chimpGroupRequireKernel(b)
+			chimpGroupLogKernel(b)
 			chimpGroupBenchDecode(b, groups)
 		})
 		b.Run("decodeall", func(b *testing.B) {
@@ -234,6 +237,7 @@ func BenchmarkChimpGroup(b *testing.B) {
 
 			benchmarkFloatSink = float64(produced)
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/8, "ns/column")
+			chimpGroupLogKernel(b)
 		})
 	})
 
@@ -241,6 +245,7 @@ func BenchmarkChimpGroup(b *testing.B) {
 		for _, share := range []float64{0.001, 0.01, 0.1, 1} {
 			b.Run(fmt.Sprintf("unsupported=%g%%/%s", share*100, spread), func(b *testing.B) {
 				chimpGroupRequireKernel(b)
+				chimpGroupLogKernel(b)
 				groups := chimpGroupBenchUnsupported(share, spread == "alllanes")
 				untaken, lanes, handedOff := chimpGroupBenchCensus(b, groups)
 				b.Logf("untaken/value %.5f, untaken-lanes/group %.4f, handed-off/value %.5f", untaken, lanes, handedOff)
@@ -375,6 +380,8 @@ func chimpGroupSweepTime(b *testing.B, groups []chimpGroupBenchGroup, t chimpGro
 // Both sides enter the kernel with eight lanes for 34 steps;
 // then side=continue keeps the k lanes in the kernel for their last r values,
 // and side=handoff hands them to the scalar loop.
+//
+// Every side logs the kernel of its process (chimpGroupLogKernel).
 func BenchmarkChimpGroupSweep(b *testing.B) {
 	chimpGroupRequireKernel(b)
 
@@ -421,6 +428,7 @@ func BenchmarkChimpGroupSweep(b *testing.B) {
 						}
 						for _, side := range sides {
 							b.Run("side="+side.name, func(b *testing.B) {
+								chimpGroupLogKernel(b)
 								chimpGroupSweepCheck(b, groups, side.tuple, side.check)
 								chimpGroupSweepTime(b, groups, side.tuple)
 								b.ReportMetric(bitsPerValue, "bits/value")
@@ -447,6 +455,7 @@ func BenchmarkChimpGroupSweep(b *testing.B) {
 					}
 					for _, side := range sides {
 						b.Run("side="+side.name, func(b *testing.B) {
+							chimpGroupLogKernel(b)
 							chimpGroupSweepCheck(b, groups, side.tuple, func(columns, _, steps int) error {
 								if columns != 8 || steps != side.steps {
 									return fmt.Errorf("%d columns entered the kernel for %d steps, want 8 columns and %d steps", columns, steps, side.steps)

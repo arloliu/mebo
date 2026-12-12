@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -448,7 +449,10 @@ func BenchmarkNumericBlobSetMaterialize_Sparse(b *testing.B) {
 // the share of the row's value columns that the Chimp group decode takes into its kernel.
 // The share is counted in a pass of its own once the timed loop has ended and the timer has stopped,
 // so every revision of this benchmark starts its timed loop from the same state.
-// The consumer row fails when the kernel can run and takes no column, so it cannot time an idle kernel unnoticed.
+// Every row logs the kernel its group decode runs, as "chimp group kernel: <name>" (setMaterialBenchKernel).
+// Under a kernel's name the consumer row fails when the kernel took no column,
+// and under none every row fails when a column entered a kernel,
+// so no row can time an idle kernel, or a kernel it does not name, unnoticed.
 func BenchmarkNumericBlobSet_MaterializeMetricByName(b *testing.B) {
 	whole := func(opts ...func(*setFixture)) func(*testing.B) setMaterialRow {
 		return func(b *testing.B) setMaterialRow { return wholeSetRow(b, consumerSetFixture(opts...)) }
@@ -508,6 +512,7 @@ func BenchmarkNumericBlobSet_MaterializeMetricByName(b *testing.B) {
 		setMaterialBenchRow{"quiet=start", whole(quietWhere(func(k int) bool { return k < 16 }))},
 		setMaterialBenchRow{"quiet=spells", whole(quietWhere(func(k int) bool { return k%250 < 16 }))},
 	)
+	kernel := setMaterialBenchKernel(b)
 
 	for _, row := range rows {
 		b.Run(row.name, func(b *testing.B) {
@@ -532,12 +537,39 @@ func BenchmarkNumericBlobSet_MaterializeMetricByName(b *testing.B) {
 
 			// b.Loop stopped the timer when it returned false: this pass adds no time and no allocation to the row.
 			kernelShare := work.kernelColumnShare(b)
-			if row.name == "consumer" && ienc.ChimpGroupDecodeEnabled() && kernelShare == 0 {
-				b.Fatal("the group decode kernel can run on this machine and took no column")
+			b.Logf("chimp group kernel: %s", kernel)
+			if kernel == "none" && kernelShare != 0 {
+				b.Fatalf("the row runs without a kernel, and a share of %g of its columns entered one", kernelShare)
+			}
+			if kernel != "none" && row.name == "consumer" && kernelShare == 0 {
+				b.Fatalf("the %s kernel took no column", kernel)
 			}
 			b.ReportMetric(kernelShare, "kernel-columns/column")
 		})
 	}
+}
+
+// setMaterialBenchKernel names the Chimp group kernel the rows of a benchmark run:
+// avx512 where the group decode has its kernel, and none where the rows run without one.
+// With MEBO_BENCH_CHIMP_GROUP=off it clears chimpGroupDecode until the benchmark ends, and the name is none:
+// one binary can then be timed with and without the group decode, with no CPU feature switched off.
+// Any other value of the variable fails the benchmark.
+func setMaterialBenchKernel(b *testing.B) string {
+	b.Helper()
+	switch mode := os.Getenv("MEBO_BENCH_CHIMP_GROUP"); mode {
+	case "":
+		if ienc.ChimpGroupDecodeEnabled() {
+			return "avx512"
+		}
+	case "off":
+		prev := chimpGroupDecode
+		chimpGroupDecode = false
+		b.Cleanup(func() { chimpGroupDecode = prev })
+	default:
+		b.Fatalf("MEBO_BENCH_CHIMP_GROUP=%q: the only value it takes is off", mode)
+	}
+
+	return "none"
 }
 
 // setMixKind returns the kind of metric m in the monitoring mix:
@@ -806,7 +838,7 @@ func (r *setMaterialRow) check(b *testing.B) {
 
 // kernelColumnShare materializes one period of the row and returns the share of the value columns it visits
 // that the Chimp group decode took into its kernel, as chimpGroupObserve reports them.
-// It is 0 where the kernel cannot run, and for a row whose columns never enter it.
+// It is 0 where the kernel cannot run or the group decode is off, and for a row whose columns never enter it.
 func (r *setMaterialRow) kernelColumnShare(b *testing.B) float64 {
 	b.Helper()
 	kernelColumns, columns := 0, 0
