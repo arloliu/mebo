@@ -550,7 +550,7 @@ func BenchmarkNumericBlobSet_MaterializeMetricByName(b *testing.B) {
 }
 
 // setMaterialBenchKernel names the Chimp group kernel the rows of a benchmark run:
-// avx512 where the group decode has its kernel, and none where the rows run without one.
+// avx512 or avx2, as ienc.ChimpGroupKernel names it, and none where the rows run without one.
 // With MEBO_BENCH_CHIMP_GROUP=off it clears chimpGroupDecode until the benchmark ends, and the name is none:
 // one binary can then be timed with and without the group decode, with no CPU feature switched off.
 // Any other value of the variable fails the benchmark.
@@ -558,8 +558,8 @@ func setMaterialBenchKernel(b *testing.B) string {
 	b.Helper()
 	switch mode := os.Getenv("MEBO_BENCH_CHIMP_GROUP"); mode {
 	case "":
-		if ienc.ChimpGroupDecodeEnabled() {
-			return "avx512"
+		if kernel := ienc.ChimpGroupKernel(); kernel != "" {
+			return kernel
 		}
 	case "off":
 		prev := chimpGroupDecode

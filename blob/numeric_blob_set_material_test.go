@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/rand"
@@ -3109,20 +3110,20 @@ func requireDenseSetUses(t *testing.T, blobs []NumericBlob, names []string, room
 	requireMaterializeUses(t, blobs, "absent", chimpGroupUse{})
 }
 
-// chimpGroupKernelRuns reports whether the group decode's kernel runs on this machine.
-// Where it does not, a test still compares every result with the reference, and skips what it pins about the kernel.
-// MEBO_REQUIRE_AVX512=1 turns that skip into a failure:
-// set it on a runner meant to execute the kernel, so its pins cannot pass by being skipped.
+// chimpGroupKernelRuns reports whether the group decode has a kernel in this process: ienc.ChimpGroupKernel names it.
+// Where it has none, a test still compares every result with the reference, and skips what it pins about the kernel.
+// MEBO_REQUIRE_CHIMP_KERNEL=<name> fails the test unless the process dispatches to that kernel:
+// set it on a runner meant to execute the kernel, so its pins cannot pass by being skipped, or on the other kernel.
+// This package tests one kernel per process;
+// on a CPU with AVX-512 the AVX2 kernel is reached in a process with GODEBUG=cpu.avx512dq=off.
 func chimpGroupKernelRuns(tb testing.TB) bool {
 	tb.Helper()
-	if ienc.ChimpGroupDecodeEnabled() {
-		return true
-	}
-	if os.Getenv("MEBO_REQUIRE_AVX512") == "1" {
-		tb.Fatal("the Chimp group decode kernel cannot run on this machine, and MEBO_REQUIRE_AVX512=1")
+	kernel := ienc.ChimpGroupKernel()
+	if want := os.Getenv("MEBO_REQUIRE_CHIMP_KERNEL"); want != "" && want != kernel {
+		tb.Fatalf("MEBO_REQUIRE_CHIMP_KERNEL=%s, and the process dispatches to the Chimp group kernel %q", want, cmp.Or(kernel, "none"))
 	}
 
-	return false
+	return kernel != ""
 }
 
 // materializeAgainstReference does the comparison of requireMaterializeMatchesReference.
