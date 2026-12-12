@@ -178,7 +178,7 @@ so materializing it gains nothing;
 a sequential axis (Gorilla and Chimp values, Delta and DeltaPacked timestamps of a metric's own) replays the column up to the index,
 about 4 ns per point for Chimp and 1 ns per point for the timestamp codecs.
 `Materialize()` on the handle decodes only the sequential axes and the tags, at about the cost of `MaterializeMetric`
-(about 12 µs for a 600-point metric over four blobs with Chimp values and tags, measured 2026-10),
+(about 6 µs for a 600-point metric over four blobs with Chimp values and tags, measured 2026-12),
 and allocates nothing when every axis is direct and the blobs have no tags, so calling it before a binary search is never the wrong choice.
 After it, `At` on that metric costs about 3 ns and a `ForEach` over the 600 points about 1.3 µs.
 For one pass over a metric, skip materialization and use the handle's `ForEach`, `ForEachValues` or `ForEachTimestamps`.

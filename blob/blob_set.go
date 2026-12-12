@@ -1072,7 +1072,7 @@ func (bs BlobSet) MaterializeText() MaterializedTextBlobSet {
 //   - bool: false if the metric is not found in any numeric blob
 //
 // Performance:
-//   - Materialization cost: about 12 µs for a 600-point metric over four blobs with Chimp values and tags,
+//   - Materialization cost: about 6 µs for a 600-point metric over four blobs with Chimp values and tags (measured 2026-12),
 //     about 3–9 ns per point without tags with Chimp values,
 //     4.8–5.3 ns where the group decode takes the columns, which needs a CPU with AVX2
 //     (columns that change often, across 1,000 blobs; up to 6 ns in sets of 8 to 16 blobs; measured 2026-12),
@@ -1112,7 +1112,7 @@ func (bs BlobSet) MaterializeNumericMetric(metricID uint64) (MaterializedNumeric
 //   - bool: false if the metric is not found in any numeric blob
 //
 // Performance:
-//   - Materialization cost: about 12 µs for a 600-point metric over four blobs with Chimp values and tags,
+//   - Materialization cost: about 6 µs for a 600-point metric over four blobs with Chimp values and tags (measured 2026-12),
 //     about 3–9 ns per point without tags with Chimp values,
 //     4.8–5.3 ns where the group decode takes the columns, which needs a CPU with AVX2
 //     (columns that change often, across 1,000 blobs; up to 6 ns in sets of 8 to 16 blobs; measured 2026-12),
