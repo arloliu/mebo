@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Faster point walks over shared timestamps,
+and a faster encoder for metrics written by name,
+with no change to the API or the encoded bytes.
+
+### Performance
+
+- **`All` and `AllByName` read the timestamps a blob has already decoded.**
+  On a blob without tags, a metric whose timestamps are a shared group
+  now pairs its value column with the timestamps decoded when the blob was opened,
+  as `ForEach` has done since v1.14.1, instead of decoding its timestamp column again.
+  `AllByName` is 14% to 27% faster with Gorilla and Chimp values, 25% to 34% with ALP,
+  34% with ALP-RLE and 36% with Raw values,
+  and `BlobSet.AllNumericsByName` 12% to 18% with Chimp values
+  (10 to 150 points, shared timestamps, no tags, a different metric on every call;
+  layout-averaged, Ryzen 9 9950X3D).
+  The ALP and ALP-RLE iterator allocates 4 times instead of 5,
+  and still decodes the values once, when it is built, as before.
+  A Gorilla or Chimp iterator takes 112 bytes instead of 96, with the same 3 allocations.
+  ALP and ALP-RLE columns of more than 8192 points, blobs with tags and metrics outside a shared group take the previous path.
+  On a blob whose timestamp bytes were cut in memory after it was opened,
+  `All` now yields the whole metric from the timestamps decoded at open, as `ForEach` already did.
+- **Point walks over shared timestamps call the callback from the decode loop.**
+  This is the path v1.14.1 added to `ForEach` and `ForEachByName` on a `NumericBlob` and a `NumericBlobSet`,
+  and to `NumericMetric.ForEach` and `ForEachRange`.
+  Gorilla and Chimp values are decoded point by point in loops that call the callback themselves,
+  so a walk stopped early still decodes nothing past its stop.
+  ALP and ALP-RLE columns are decoded whole into a pooled buffer and paired with the timestamps.
+  Raw values in the host's byte order are read in place.
+  With Gorilla and Chimp values a walk is 2.5% to 12% faster,
+  with Raw values 17% to 19%,
+  and with ALP values 7% to 26% under a callback that only reads the point.
+  Under a callback that keeps running totals an ALP walk ranges from 5% faster to 3.6% slower;
+  the 3.6% is `NumericMetric.ForEach` over 150 points, where the added cycles land in the callback.
+  Walks over blobs with tags and over metrics outside a shared group take the previous path;
+  for 30-point Chimp metrics they measured 1.9% faster to 0.5% slower and 2.7% faster to 2.4% slower.
+  In single code layouts, a walk over metrics outside a shared group measured up to 8.7% slower,
+  and a Gorilla walk stopped at its first point up to 6.9% slower;
+  with five copies of each benchmark binary, every layout was within 5%.
+- **Writing a blob by metric name is 6% to 19% faster.**
+  At `Finish` the numeric encoder now orders its index entries by sorting (metric ID, position) keys once,
+  which keeps two entries of one ID in the order they were added.
+  The name tracker of both encoders no longer keeps a set of every name:
+  until two names share a hash, the map from hash to name tells whether a name was seen,
+  and the set is built only once that happens.
+  A numeric blob of 256 metrics × 10 points written by name goes from 110.6 to 89.3 µs (19% faster),
+  with tags 17%, 100 × 30 points 9%, 2000 × 100 points 6%,
+  and the same 256 × 10 written by hashed IDs 6%
+  (V2 layout, shared DeltaPacked timestamps, Chimp values, uncompressed;
+  layout-averaged, Ryzen 9 9950X3D).
+  A text blob written by name is 14% faster.
+  Metrics added in ascending ID order are unchanged.
+  The output, errors included, is the same as before in all 3,960 encoder configurations checked,
+  2,888 of which finish a blob.
+
 ## [1.16.0] - 2026-12-03
 
 A way to write one metric of a blob or a blob set as blobs that hold that metric alone,
