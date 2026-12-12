@@ -2,6 +2,7 @@ package blob
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -53,5 +54,51 @@ func BenchmarkTextEncoder_DeltaEncoding(b *testing.B) {
 				_, _ = encoder.Finish()
 			}
 		})
+	}
+}
+
+// BenchmarkTextEncoder_MetricNames times one whole text blob whose metrics are started by name:
+// 256 metrics of 10 points each.
+func BenchmarkTextEncoder_MetricNames(b *testing.B) {
+	const (
+		metrics = 256
+		points  = 10
+	)
+	blobTS := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	names := make([]string, metrics)
+	for m := range names {
+		names[m] = "svid." + strconv.Itoa(m)
+	}
+	timestamps := make([]int64, points)
+	values := make([]string, points)
+	for i := range points {
+		timestamps[i] = blobTS.Add(time.Duration(i) * time.Second).UnixMicro()
+		values[i] = "value" + strconv.Itoa(i)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		encoder, err := NewTextEncoder(blobTS,
+			WithTextTimestampEncoding(format.TypeDelta),
+			WithTextDataCompression(format.CompressionNone))
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, name := range names {
+			if err := encoder.StartMetricName(name, points); err != nil {
+				b.Fatal(err)
+			}
+			for i := range points {
+				if err := encoder.AddDataPoint(timestamps[i], values[i], ""); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := encoder.EndMetric(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if _, err := encoder.Finish(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

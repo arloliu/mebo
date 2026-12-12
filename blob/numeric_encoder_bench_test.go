@@ -3,10 +3,12 @@ package blob
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/arloliu/mebo/format"
+	"github.com/arloliu/mebo/internal/hash"
 )
 
 type sharedTimestampBenchmarkScenario struct {
@@ -1146,4 +1148,100 @@ func buildAddDataPointTags(metricCount, pointsPerMetric int) [][]string {
 	}
 
 	return tags
+}
+
+// BenchmarkNumericEncoder_ConsumerWrite times one whole blob written the way a metrics consumer writes it:
+// every metric is started, takes its points one at a time and is ended,
+// and the blob is finished in the V2 layout with shared DeltaPacked timestamps and Chimp values, uncompressed.
+// The rows differ in how a metric is started, in the number of metrics and points, and in whether points carry tags.
+// A row writes a different blob on every operation and starts over after the blobs that hold about 160,000 points,
+// and after four blobs at the least, so that the processor cannot learn one blob's values.
+func BenchmarkNumericEncoder_ConsumerWrite(b *testing.B) {
+	hashedID := func(name string, _ int) uint64 { return hash.ID(name) }
+	ascendingID := func(_ string, m int) uint64 { return uint64(m) + 1 }
+	rows := []struct {
+		name    string
+		metrics int
+		points  int
+		id      func(name string, m int) uint64 // nil starts a metric by its name
+		tags    bool
+	}{
+		{name: "names-256x10", metrics: 256, points: 10},
+		{name: "names-100x30", metrics: 100, points: 30},
+		{name: "names-2000x100", metrics: 2000, points: 100},
+		{name: "names-tags-256x10", metrics: 256, points: 10, tags: true},
+		{name: "ids-256x10", metrics: 256, points: 10, id: hashedID},
+		{name: "ascending-ids-256x10", metrics: 256, points: 10, id: ascendingID},
+	}
+	for _, row := range rows {
+		b.Run(row.name, func(b *testing.B) {
+			blobs := max(4, 160_000/(row.metrics*row.points)+1)
+			fixture := setFixture{blobs: blobs, metrics: row.metrics, kind: setMixKind}
+			names := make([]string, row.metrics)
+			ids := make([]uint64, row.metrics)
+			for m := range names {
+				names[m] = "svid." + strconv.Itoa(m)
+				if row.id != nil {
+					ids[m] = row.id(names[m], m)
+				}
+			}
+			tag := ""
+			if row.tags {
+				tag = "ok"
+			}
+			first := time.Unix(1_700_000_000, 0).UTC()
+			starts := make([]time.Time, blobs)
+			timestamps := make([][]int64, blobs)
+			values := make([][][]float64, blobs)
+			for k := range blobs {
+				starts[k] = first.Add(time.Duration(k*row.points) * time.Second)
+				timestamps[k] = make([]int64, row.points)
+				for j := range timestamps[k] {
+					timestamps[k][j] = starts[k].UnixMicro() + int64(j)*1_000_000
+				}
+				values[k] = make([][]float64, row.metrics)
+				for m := range row.metrics {
+					values[k][m] = setFixtureColumn(fixture, k, m, row.points)
+				}
+			}
+
+			b.ReportAllocs()
+			operations := 0
+			for b.Loop() {
+				k := operations % blobs
+				operations++
+				enc, err := NewNumericEncoder(starts[k],
+					WithLittleEndian(), WithBlobLayoutV2(), WithSharedTimestamps(),
+					WithTimestampEncoding(format.TypeDeltaPacked), WithTimestampCompression(format.CompressionNone),
+					WithValueEncoding(format.TypeChimp), WithValueCompression(format.CompressionNone),
+					WithTagsEnabled(row.tags))
+				if err != nil {
+					b.Fatal(err)
+				}
+				for m := range row.metrics {
+					if row.id == nil {
+						err = enc.StartMetricName(names[m], row.points)
+					} else {
+						err = enc.StartMetricID(ids[m], row.points)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+					column := values[k][m]
+					for j, ts := range timestamps[k] {
+						if err := enc.AddDataPoint(ts, column[j], tag); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if err := enc.EndMetric(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := enc.Finish(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(operations*row.metrics), "ns/metric")
+		})
+	}
 }
