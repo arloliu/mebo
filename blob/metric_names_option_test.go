@@ -333,8 +333,7 @@ func TestStartMetricID_ErrorPrecedence(t *testing.T) {
 }
 
 // ==============================================================================
-// The collision tracker's seen-name set rejects a repeated name, exercised
-// under WithMetricNames() (no collision).
+// The collision tracker rejects a repeated name, exercised under WithMetricNames() (no collision).
 // ==============================================================================
 
 func TestWithMetricNames_DuplicateNameRejected(t *testing.T) {
@@ -346,8 +345,7 @@ func TestWithMetricNames_DuplicateNameRejected(t *testing.T) {
 	require.NoError(t, enc.AddDataPoint(start.UnixMicro(), 1.0, ""))
 	require.NoError(t, enc.EndMetric())
 
-	// Repeating the same name with no collision involved must still be
-	// rejected by the seen-name set inside the tracker's Probe.
+	// Repeating the same name with no collision involved must still be rejected by the tracker's Probe.
 	err = enc.StartMetricName("metric.one", 1)
 	require.ErrorIs(t, err, errs.ErrMetricAlreadyStarted)
 }
