@@ -55,13 +55,13 @@ func encodeCollisionNumeric(t *testing.T, opts ...NumericEncoderOption) []byte {
 // (metric_names_option_test.go): raw timestamp/value encoding (8 bytes/point,
 // no compression) plus a large first entry.
 //
-// A is inserted before B. Both hash to the same MetricID (cnH), and the V2
-// sort is a stable sort keyed on MetricID alone (sortEntriesByMetricID), so
-// equal-ID ties preserve insertion order: A always lands at index 0 and B at
-// index 1. B's stored delta offset is therefore exactly A's payload byte
-// length, so making A large enough (aPoints below) forces V2Ext for the whole
-// blob while leaving B's own values unchanged from the V1/V2 fixture
-// ([2.0, 2.5, 2.7]).
+// A is inserted before B.
+// Both hash to the same MetricID (cnH),
+// and the V2 sort (sortEntriesByMetricID) keeps entries of one MetricID in the order they were added in:
+// A always lands at index 0 and B at index 1.
+// B's stored delta offset is therefore exactly A's payload byte length,
+// so making A large enough (aPoints below) forces V2Ext for the whole blob
+// while leaving B's own values unchanged from the V1/V2 fixture ([2.0, 2.5, 2.7]).
 func encodeCollisionNumericV2Ext(t *testing.T) (data []byte, aVals []float64) {
 	t.Helper()
 	start := time.Now()

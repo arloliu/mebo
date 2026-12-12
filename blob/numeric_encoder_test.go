@@ -1,8 +1,12 @@
 package blob
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"math/rand"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -3868,5 +3872,209 @@ func TestAddFromRows_RejectsRowCountOverflowingCapacityCheck(t *testing.T) {
 			require.NoError(t, add(enc, huge[:512]))
 			require.NoError(t, enc.EndMetric())
 		})
+	}
+}
+
+// referenceSortEntriesByMetricID is sortEntriesByMetricID as it was
+// while it sorted a permutation of the entries with a stable sort keyed on the MetricID alone.
+// It changes entries and names in place, as the method changes the encoder's, and returns the three payloads.
+func referenceSortEntriesByMetricID(
+	entries []section.NumericIndexEntry, names []string, rawTs, rawVal, rawTag []byte,
+) (sortedTs, sortedVal, sortedTag []byte) {
+	n := len(entries)
+	if n <= 1 {
+		return rawTs, rawVal, rawTag
+	}
+
+	type absEntry struct {
+		tsOff, valOff, tagOff int
+		tsLen, valLen, tagLen int
+	}
+
+	abs := make([]absEntry, n)
+	var tsAcc, valAcc, tagAcc int
+	for i := range n {
+		tsAcc += entries[i].TimestampOffset
+		valAcc += entries[i].ValueOffset
+		tagAcc += entries[i].TagOffset
+		abs[i].tsOff = tsAcc
+		abs[i].valOff = valAcc
+		abs[i].tagOff = tagAcc
+	}
+
+	for i := range n {
+		if i < n-1 {
+			abs[i].tsLen = abs[i+1].tsOff - abs[i].tsOff
+			abs[i].valLen = abs[i+1].valOff - abs[i].valOff
+			abs[i].tagLen = abs[i+1].tagOff - abs[i].tagOff
+		} else {
+			abs[i].tsLen = len(rawTs) - abs[i].tsOff
+			abs[i].valLen = len(rawVal) - abs[i].valOff
+			if len(rawTag) > 0 {
+				abs[i].tagLen = len(rawTag) - abs[i].tagOff
+			}
+		}
+	}
+
+	perm := make([]int, n)
+	for i := range n {
+		perm[i] = i
+	}
+	slices.SortStableFunc(perm, func(a, b int) int {
+		return cmp.Compare(entries[a].MetricID, entries[b].MetricID)
+	})
+
+	sortedEntries := make([]section.NumericIndexEntry, n)
+	sortedAbs := make([]absEntry, n)
+	for i, orig := range perm {
+		sortedEntries[i] = entries[orig]
+		sortedAbs[i] = abs[orig]
+	}
+
+	if len(names) > 0 {
+		sortedNames := make([]string, n)
+		for i, orig := range perm {
+			sortedNames[i] = names[orig]
+		}
+		copy(names, sortedNames)
+	}
+
+	newTs := make([]byte, len(rawTs))
+	newVal := make([]byte, len(rawVal))
+	var newTag []byte
+	if len(rawTag) > 0 {
+		newTag = make([]byte, len(rawTag))
+	}
+
+	var tsPos, valPos, tagPos int
+	for i := range n {
+		copy(newTs[tsPos:], rawTs[sortedAbs[i].tsOff:sortedAbs[i].tsOff+sortedAbs[i].tsLen])
+		copy(newVal[valPos:], rawVal[sortedAbs[i].valOff:sortedAbs[i].valOff+sortedAbs[i].valLen])
+		if len(rawTag) > 0 {
+			copy(newTag[tagPos:], rawTag[sortedAbs[i].tagOff:sortedAbs[i].tagOff+sortedAbs[i].tagLen])
+		}
+
+		tsPos += sortedAbs[i].tsLen
+		valPos += sortedAbs[i].valLen
+		tagPos += sortedAbs[i].tagLen
+	}
+
+	for i := range n {
+		if i == 0 {
+			sortedEntries[i].TimestampOffset = 0
+			sortedEntries[i].ValueOffset = 0
+			sortedEntries[i].TagOffset = 0
+		} else {
+			sortedEntries[i].TimestampOffset = sortedAbs[i-1].tsLen
+			sortedEntries[i].ValueOffset = sortedAbs[i-1].valLen
+			sortedEntries[i].TagOffset = sortedAbs[i-1].tagLen
+		}
+	}
+
+	copy(entries, sortedEntries)
+
+	return newTs, newVal, newTag
+}
+
+// sortFixtureTags says what a sort fixture does with tags.
+type sortFixtureTags int
+
+const (
+	sortFixtureNoTags      sortFixtureTags = iota // no tag bytes, and no entry counts any
+	sortFixtureTagged                             // every entry has its tag bytes in the tag payload
+	sortFixtureTagsDropped                        // the entries count tag bytes and the tag payload is empty
+)
+
+// sortFixture is a set of index entries in the order an encoder would have added them, with the payloads they describe.
+type sortFixture struct {
+	entries               []section.NumericIndexEntry
+	names                 []string
+	rawTs, rawVal, rawTag []byte
+}
+
+// newSortFixture builds n entries: entry i has the MetricID id gives it, a name that tells its position,
+// and segments of random length and content.
+func newSortFixture(rng *rand.Rand, n int, id func(i, n int, rng *rand.Rand) uint64, withNames bool, tags sortFixtureTags) sortFixture {
+	segment := func(payload []byte, length int) []byte {
+		for range length {
+			payload = append(payload, byte(rng.Intn(256)))
+		}
+
+		return payload
+	}
+	f := sortFixture{entries: make([]section.NumericIndexEntry, n)}
+	if withNames {
+		f.names = make([]string, 0, n)
+	}
+	var prevTs, prevVal, prevTag int
+	for i := range n {
+		f.entries[i] = section.NewNumericIndexEntry(id(i, n, rng), 1+rng.Intn(50))
+		f.entries[i].TimestampOffset, f.entries[i].ValueOffset = prevTs, prevVal
+		prevTs, prevVal = 1+rng.Intn(9), 1+rng.Intn(17)
+		f.rawTs, f.rawVal = segment(f.rawTs, prevTs), segment(f.rawVal, prevVal)
+		if tags != sortFixtureNoTags {
+			f.entries[i].TagOffset = prevTag
+			prevTag = rng.Intn(4)
+			if tags == sortFixtureTagged {
+				f.rawTag = segment(f.rawTag, prevTag)
+			}
+		}
+		if withNames {
+			f.names = append(f.names, "added."+strconv.Itoa(i))
+		}
+	}
+
+	return f
+}
+
+// TestNumericEncoder_SortEntriesByMetricID_MatchesReference holds the sort of the V2 layout to the reference:
+// the same entries with the same offsets, the same names and the same three payloads,
+// for entries that share a MetricID as well, which must stay in the order they were added in.
+func TestNumericEncoder_SortEntriesByMetricID_MatchesReference(t *testing.T) {
+	ids := []struct {
+		name string
+		id   func(i, n int, rng *rand.Rand) uint64
+	}{
+		{"distinct IDs in random order", func(_, _ int, rng *rand.Rand) uint64 { return rng.Uint64() | 1 }},
+		{"about four entries per ID", func(_, n int, rng *rand.Rand) uint64 { return uint64(rng.Intn(n/4+1)) + 1 }},
+		{"two IDs", func(_, _ int, rng *rand.Rand) uint64 { return uint64(rng.Intn(2)) + 1 }},
+		{"one ID", func(int, int, *rand.Rand) uint64 { return 7 }},
+		{"ascending IDs", func(i, _ int, _ *rand.Rand) uint64 { return uint64(i) + 1 }},
+		{"descending IDs", func(i, n int, _ *rand.Rand) uint64 { return uint64(n - i) }},
+		{"ascending runs of one ID", func(i, _ int, _ *rand.Rand) uint64 { return uint64(i/3) + 1 }},
+	}
+	payloads := []struct {
+		name      string
+		withNames bool
+		tags      sortFixtureTags
+	}{
+		{"IDs only", false, sortFixtureNoTags},
+		{"names", true, sortFixtureNoTags},
+		{"names and tags", true, sortFixtureTagged},
+		{"tags", false, sortFixtureTagged},
+		{"names, tag payload dropped", true, sortFixtureTagsDropped},
+	}
+	for _, idCase := range ids {
+		for _, payload := range payloads {
+			t.Run(idCase.name+"/"+payload.name, func(t *testing.T) {
+				rng := rand.New(rand.NewSource(20261211))
+				for _, n := range []int{0, 1, 2, 3, 12, 13, 50, 257, 1000} {
+					f := newSortFixture(rng, n, idCase.id, payload.withNames, payload.tags)
+
+					wantEntries, wantNames := slices.Clone(f.entries), slices.Clone(f.names)
+					wantTs, wantVal, wantTag := referenceSortEntriesByMetricID(wantEntries, wantNames, f.rawTs, f.rawVal, f.rawTag)
+
+					enc := createTestEncoder(t)
+					enc.indexEntries, enc.metricNames = slices.Clone(f.entries), slices.Clone(f.names)
+					gotTs, gotVal, gotTag := enc.sortEntriesByMetricID(f.rawTs, f.rawVal, f.rawTag)
+
+					require.Equal(t, wantEntries, enc.indexEntries, "entries, n=%d", n)
+					require.Equal(t, wantNames, enc.metricNames, "names, n=%d", n)
+					require.Equal(t, wantTs, gotTs, "timestamp payload, n=%d", n)
+					require.Equal(t, wantVal, gotVal, "value payload, n=%d", n)
+					require.Equal(t, wantTag, gotTag, "tag payload, n=%d", n)
+				}
+			})
+		}
 	}
 }
