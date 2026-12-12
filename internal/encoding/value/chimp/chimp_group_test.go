@@ -86,6 +86,19 @@ func chimpGroupRequireKernel(t testing.TB) {
 	}
 }
 
+// chimpGroupLogKernel logs the kernel the group decode runs on this machine, as "chimp group kernel: <name>":
+// avx512, or none where it has no kernel.
+// Every benchmark row of the group decode logs it, also a row that decodes without the kernel,
+// so a measurement can check which kernel the process it timed dispatched to.
+func chimpGroupLogKernel(b *testing.B) {
+	b.Helper()
+	name := "none"
+	if GroupDecodeEnabled() {
+		name = "avx512"
+	}
+	b.Logf("chimp group kernel: %s", name)
+}
+
 // chimpGroupEncode returns col as a Chimp column.
 func chimpGroupEncode(col []float64) []byte {
 	enc := NewNumericChimpEncoder()
