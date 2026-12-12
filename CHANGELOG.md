@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-12
+
 Faster point walks over shared timestamps,
 and a faster encoder for metrics written by name,
 with no change to the API or the encoded bytes.
@@ -1232,7 +1234,8 @@ Packages under `internal/` are not covered by stability guarantees.
 ### License
 Apache License 2.0
 
-[Unreleased]: https://github.com/arloliu/mebo/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/arloliu/mebo/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/arloliu/mebo/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/arloliu/mebo/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/arloliu/mebo/compare/v1.14.2...v1.15.0
 [1.14.2]: https://github.com/arloliu/mebo/compare/v1.14.1...v1.14.2
