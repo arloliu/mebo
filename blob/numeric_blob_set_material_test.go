@@ -3115,7 +3115,7 @@ func requireDenseSetUses(t *testing.T, blobs []NumericBlob, names []string, room
 // MEBO_REQUIRE_CHIMP_KERNEL=<name> fails the test unless the process dispatches to that kernel:
 // set it on a runner meant to execute the kernel, so its pins cannot pass by being skipped, or on the other kernel.
 // This package tests one kernel per process;
-// on a CPU with AVX-512 the AVX2 kernel is reached in a process with GODEBUG=cpu.avx512dq=off.
+// on a CPU with AVX-512 the AVX-512 kernel is reached in a process with GODEBUG=cpu.avx2=off.
 func chimpGroupKernelRuns(tb testing.TB) bool {
 	tb.Helper()
 	kernel := ienc.ChimpGroupKernel()

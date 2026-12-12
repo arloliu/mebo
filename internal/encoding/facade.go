@@ -234,7 +234,7 @@ func ChimpGroupDecodeEnabled() bool {
 }
 
 // ChimpGroupKernel names the kernel ChimpColumnGroup runs its groups through:
-// "avx512", "avx2", or "" where it has none.
+// "avx2", "avx512" where the AVX2 kernel is off, or "" where it has none.
 func ChimpGroupKernel() string {
 	return chimp.GroupKernel()
 }

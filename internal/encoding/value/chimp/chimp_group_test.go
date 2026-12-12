@@ -98,11 +98,11 @@ type chimpGroupBits struct {
 // chimpGroupGatedKernels lists the kernels whose gates are true, in the order GroupKernel asks them.
 func chimpGroupGatedKernels() []string {
 	var kernels []string
-	if chimpGroupAVX512 {
-		kernels = append(kernels, "avx512")
-	}
 	if chimpGroupAVX2 {
 		kernels = append(kernels, "avx2")
+	}
+	if chimpGroupAVX512 {
+		kernels = append(kernels, "avx512")
 	}
 
 	return kernels
@@ -150,9 +150,9 @@ func chimpGroupSelectKernel(tb testing.TB, kernel string) (restore func()) {
 	}
 	avx512, avx2 := chimpGroupAVX512, chimpGroupAVX2
 	restore = func() { chimpGroupAVX512, chimpGroupAVX2 = avx512, avx2 }
-	// GroupKernel asks the AVX-512 gate first: the AVX2 kernel is reached with that gate cleared.
-	if kernel == "avx2" {
-		chimpGroupAVX512 = false
+	// GroupKernel asks the AVX2 gate first: the AVX-512 kernel is reached with that gate cleared.
+	if kernel == "avx512" {
+		chimpGroupAVX2 = false
 	}
 	if got := GroupKernel(); got != kernel {
 		restore()
@@ -1271,16 +1271,16 @@ func testChimpGroupGCAndStackMoves(t *testing.T) {
 }
 
 // TestChimpGroup_Dispatch requires the kernel the process started with to be the one the CPU's features imply:
-// avx512 with AVX-512 DQ and BW, else avx2 with AVX2, else none.
+// avx2 with AVX2, else avx512 with AVX-512 DQ and BW, else none.
 // A gate that a change broke fails here, where the other tests would run the other kernel only, or skip their pins.
 func TestChimpGroup_Dispatch(t *testing.T) {
 	chimpGroupCheckRequired(t)
 	want, kernels := "", []string(nil)
-	if arch.X86HasAVX2() {
-		want, kernels = "avx2", []string{"avx2"}
-	}
 	if arch.X86HasAVX512DQ() && arch.X86HasAVX512BW() {
-		want, kernels = "avx512", append([]string{"avx512"}, kernels...)
+		want, kernels = "avx512", []string{"avx512"}
+	}
+	if arch.X86HasAVX2() {
+		want, kernels = "avx2", append([]string{"avx2"}, kernels...)
 	}
 	t.Logf("chimp group kernel at start: %s", cmp.Or(chimpGroupKernelAtStart, "none"))
 	require.Equal(t, want, chimpGroupKernelAtStart, "the kernel the process started with")
