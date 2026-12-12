@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **Materializing one Chimp metric across the blobs of a set now has a kernel on a CPU with AVX2 and no AVX-512.**
+  `BlobSet.MaterializeNumericMetric`, `NumericBlobSet.MaterializeMetric` and their `ByName` forms decode its columns in groups,
+  which have had an AVX-512 kernel alone since v1.14.2.
+  The new kernel needs AVX2 only, and takes a group of columns under the rules v1.14.2 lists.
+  Over 1,000 blobs of 30 to 40 points, with a mix of gauges, counters, near-constant and full-precision columns,
+  one metric goes from 263.9 to 171.6 µs (7.5 to 4.9 ns per point), 35% faster.
+  Gauges alone are 44% faster, full-precision values 40%, counters 24%;
+  blobs that all hold 35 points 41%, 150 points 45% and 10 points 26%;
+  sets of 4, 8 and 64 blobs 14%, 32% and 35%, and a set with tags 19%
+  (little endian, V2 layout, shared DeltaPacked timestamps, no stored names, data that is not repeated between iterations;
+  layout-averaged, Ryzen 9 9950X3D).
+  That CPU has AVX-512: both sides ran with one AVX-512 feature masked (`GODEBUG=cpu.avx512dq=off`),
+  which leaves the earlier code without a kernel and makes the new code take the AVX2 kernel.
+  Nothing was measured on a CPU that has AVX2 only,
+  and nothing on Intel's Gracemont efficiency cores, which the kernel is written for.
+  For Gracemont there is a static check alone:
+  every instruction form of the kernel was looked up on uops.info under Alder Lake-E, none runs from microcode,
+  and the kernel uses no gather and no variable blend.
+  The API and the encoded bytes are unchanged, and the result is identical to the scalar decode's.
+- **A metric whose columns never enter the kernel is about 2% slower on a CPU with AVX2 and no AVX-512.**
+  The group path now asks whether a group would enter the kernel before it declines,
+  a cost a CPU with AVX-512 has carried since v1.14.2.
+  Near-constant values go from 129.3 to 132.6 µs and constant values from 96.7 to 98.8 µs
+  (1.9% to 2.5% slower; 1.9% and 1.3% on one binary with the group decode switched on and off).
+  A set whose Chimp columns are spread thinly among another encoding (one blob in eight, in the benchmark)
+  measured 2.6% and 2.8% slower in two runs (521.2 to 535.0 µs in the first), and up to 5.5% in one code layout.
+  Sets of one to three blobs, ALP-RLE values and a process without a kernel are unchanged, within 0.5%.
+- **A CPU with AVX2 and AVX-512 now runs the AVX2 kernel.**
+  On the Ryzen 9 9950X3D it is about 5% faster than the AVX-512 kernel on the mix above (179.7 to 170.1 µs),
+  and 14% faster where columns are long or change in every bit
+  (blobs of 150 points 670.8 to 577.2 µs, full-precision values 218.7 to 187.8 µs);
+  short or quiet columns are within 3%.
+  The two kernels were compared in runs of their own with no feature masked,
+  so their AVX2 times differ from those above;
+  the 14% figures come from a noisier run, ±4% to ±12% on those rows.
+  The order was decided on that one CPU, a Zen 5, where gathers are comparatively slow.
+  The AVX-512 kernel stays in the library.
+- **`GODEBUG=cpu.avx512dq=off` no longer turns the group decode off on a CPU with AVX2.**
+  It is the switch v1.14.2 documented, and it now leaves the AVX2 kernel running.
+  `GODEBUG=cpu.avx2=off` selects the AVX-512 kernel on a CPU with AVX-512 DQ and BW,
+  and turns the group decode off on a CPU without them.
+  `GODEBUG=cpu.avx2=off,cpu.avx512dq=off` turns it off for the whole process.
+  `cpu.avx2=off` is a setting of the Go runtime, not of the group decode:
+  it reaches everything in the process that asks for AVX2.
+  In mebo that is also the packing kernel of the DeltaPacked timestamp encoder, on every CPU,
+  the DeltaPacked timestamp decode kernel on a CPU without AVX-512 VBMI,
+  and the delta-of-delta kernel of the Delta and DeltaPacked timestamp encoders on a CPU without AVX-512.
+  `cpu.avx512dq=off` turns off the ALP kernels, as before.
+
 ## [1.16.1] - 2026-12-12
 
 Faster point walks over shared timestamps,
