@@ -3,10 +3,13 @@
 package chimp
 
 import (
+	"cmp"
 	"math"
 	"math/rand"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -40,10 +43,32 @@ func chimpGroupGuardedPayloads(t *testing.T) (pages [8][]byte) {
 // Every lane asks for more values than its column holds, so the kernel walks the shortest lane to its last bit;
 // each lane takes its turn as the shortest, with a column whose values end on its last bit,
 // where the kernel's window load starts at the first byte after the column and needs all 16 bytes.
-func TestChimpGroup_GuardPage(t *testing.T) {
+//
+// In a second set of groups all eight lanes enter the kernel.
+// The shortest lane has exactly 16 bytes between its column and the inaccessible page, and every other lane 64,
+// so each of the eight lanes in turn is the one whose load must not pass 16 bytes.
+func TestChimpGroup_GuardPage(t *testing.T) { chimpGroupEachKernel(t, testChimpGroupGuardPage) }
+
+// testChimpGroupGuardPage is TestChimpGroup_GuardPage with the group decode on one kernel.
+func testChimpGroupGuardPage(t *testing.T) {
 	chimpGroupRequireKernel(t)
 	pages := chimpGroupGuardedPayloads(t)
-	tails := [8]int{16, 0, 16, 7, 16, 8, 16, 15}
+	chimpGroupGuardPageGroups(t, pages, func(_, lane int) int { return [8]int{16, 0, 16, 7, 16, 8, 16, 15}[lane] })
+	chimpGroupGuardPageGroups(t, pages, func(shortest, lane int) int {
+		if lane == shortest {
+			return chimpGroupReadAhead
+		}
+
+		return 4 * chimpGroupReadAhead
+	})
+}
+
+// chimpGroupGuardPageGroups decodes eight groups on the guarded pages, each lane in turn the shortest of its group,
+// and compares every lane with DecodeAll.
+// tail gives the bytes of payload between a lane's column and the page's end, by the group's shortest lane and the lane.
+// The lanes with chimpGroupReadAhead bytes or more enter the kernel, in one call that stops where the first of them ends.
+func chimpGroupGuardPageGroups(t *testing.T, pages [8][]byte, tail func(shortest, lane int) int) {
+	t.Helper()
 	const short, long, extra = 30, 38, 8
 
 	// endsOnLastBit returns a dense column of n values that DecodeAll, asked for more, walks to its very last bit.
@@ -62,14 +87,14 @@ func TestChimpGroup_GuardPage(t *testing.T) {
 		var g ColumnGroup
 		var want [8][]float64
 		var produced [8]int
-		kernelSteps := math.MaxInt
+		kernelSteps, kernelLanes := math.MaxInt, 0
 		for i := range 8 {
 			n := long
 			if i == shortest {
 				n = short
 			}
 			column := endsOnLastBit(i, n)
-			payload := pages[i][len(pages[i])-len(column)-tails[i]:]
+			payload := pages[i][len(pages[i])-len(column)-tail(shortest, i):]
 			_, _ = rng.Read(payload)
 			copy(payload, column)
 
@@ -81,8 +106,9 @@ func TestChimpGroup_GuardPage(t *testing.T) {
 			produced[i] = NumericChimpDecoder{}.DecodeAll(column, n+extra, want[i])
 			require.GreaterOrEqual(t, produced[i], n)
 			require.Less(t, produced[i], n+extra, "lane %d: the column holds what it is asked for", i)
-			if tails[i] == chimpGroupReadAhead {
+			if tail(shortest, i) >= chimpGroupReadAhead {
 				kernelSteps = min(kernelSteps, produced[i]-1)
+				kernelLanes++
 			}
 		}
 
@@ -91,26 +117,60 @@ func TestChimpGroup_GuardPage(t *testing.T) {
 			require.Equal(t, produced[i], g.Produced[i], "shortest %d: lane %d", shortest, i)
 			require.True(t, chimpGroupSameBits(want[i], g.Dst[i]), "shortest %d: lane %d differs from DecodeAll", shortest, i)
 		}
-		// Only the four lanes with 16 bytes enter, and the kernel stops where the first of them ends.
-		require.Equal(t, 4, g.Columns, "shortest %d: columns in the kernel", shortest)
+		// Only the lanes with 16 bytes or more enter, and the kernel stops where the first of them ends.
+		require.Equal(t, kernelLanes, g.Columns, "shortest %d: columns in the kernel", shortest)
 		require.Equal(t, kernelSteps, g.Steps, "shortest %d: kernel steps", shortest)
 		require.Equal(t, 1, g.Calls, "shortest %d: kernel calls", shortest)
 	}
 }
 
-// TestChimpGroupDecodeAVX512_GODEBUG runs child processes with CPU features masked off.
-// The kernel needs AVX-512 DQ and BW, so it must lose eligibility without either.
-func TestChimpGroupDecodeAVX512_GODEBUG(t *testing.T) {
-	if child := os.Getenv("MEBO_CHIMP_GROUP_CHILD"); child != "" {
-		require.False(t, GroupDecodeEnabled(), "group decode kernel enabled without %s", child)
+// TestChimpGroup_GODEBUG runs child processes with CPU features masked off,
+// and requires the kernel each of them dispatches to:
+//
+//	GODEBUG                         a CPU with AVX-512 and AVX2   a CPU with AVX2 only
+//	cpu.avx512dq=off                avx2                          avx2
+//	cpu.avx512bw=off                avx2                          avx2
+//	cpu.avx2=off                    avx512                        none
+//	cpu.avx2=off,cpu.avx512dq=off   none                          none
+//
+// The parent picks its column from the kernels it sees, so it must see the whole CPU:
+// it skips when its own GODEBUG masks a CPU feature, and when MEBO_REQUIRE_CHIMP_KERNEL is set,
+// which is how the commands that require a kernel are run.
+// A child gets the GODEBUG of its row and nothing of the parent's, and no MEBO_REQUIRE_CHIMP_KERNEL.
+func TestChimpGroup_GODEBUG(t *testing.T) {
+	if want := os.Getenv("MEBO_CHIMP_GROUP_CHILD"); want != "" {
+		require.Equal(t, want, cmp.Or(GroupKernel(), "none"), "the group decode kernel under GODEBUG=%s", os.Getenv("GODEBUG"))
 
 		return
 	}
-	chimpGroupRequireKernel(t)
-	for child, godebug := range map[string]string{"DQ": "cpu.avx512dq=off", "BW": "cpu.avx512bw=off"} {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestChimpGroupDecodeAVX512_GODEBUG$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "MEBO_CHIMP_GROUP_CHILD="+child, "GODEBUG="+godebug)
+	if os.Getenv("MEBO_REQUIRE_CHIMP_KERNEL") != "" || strings.Contains(os.Getenv("GODEBUG"), "cpu.") {
+		t.Skip("the process may not see the whole CPU: GODEBUG masks a feature, or MEBO_REQUIRE_CHIMP_KERNEL is set")
+	}
+	var column int
+	switch {
+	case slices.Equal(chimpGroupKernelsAtStart, []string{"avx512", "avx2"}):
+		column = 0
+	case slices.Equal(chimpGroupKernelsAtStart, []string{"avx2"}):
+		column = 1
+	default:
+		t.Skip("the CPU has no Chimp group decode kernel")
+	}
+	rows := []struct {
+		godebug string
+		want    [2]string
+	}{
+		{"cpu.avx512dq=off", [2]string{"avx2", "avx2"}},
+		{"cpu.avx512bw=off", [2]string{"avx2", "avx2"}},
+		{"cpu.avx2=off", [2]string{"avx512", "none"}},
+		{"cpu.avx2=off,cpu.avx512dq=off", [2]string{"none", "none"}},
+	}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "GODEBUG=") || strings.HasPrefix(kv, "MEBO_REQUIRE_CHIMP_KERNEL=")
+	})
+	for _, row := range rows {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestChimpGroup_GODEBUG$", "-test.count=1")
+		cmd.Env = append(slices.Clone(env), "MEBO_CHIMP_GROUP_CHILD="+row.want[column], "GODEBUG="+row.godebug)
 		out, err := cmd.CombinedOutput()
-		require.NoErrorf(t, err, "child process with GODEBUG=%s:\n%s", godebug, out)
+		require.NoErrorf(t, err, "child process with GODEBUG=%s, which must dispatch to %s:\n%s", row.godebug, row.want[column], out)
 	}
 }

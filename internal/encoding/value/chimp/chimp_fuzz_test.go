@@ -117,12 +117,23 @@ func chimpGroupFuzzCheck(tb testing.TB, in []byte) *ColumnGroup {
 
 // FuzzChimpGroupDecode feeds ColumnGroup.Decode arbitrary columns, counts and read-ahead,
 // and requires what NumericChimpDecoder.DecodeAll gives for each column on its own.
+// Every input is decoded once with each kernel the CPU supports, so an input fails whichever kernel it breaks.
 func FuzzChimpGroupDecode(f *testing.F) {
 	for _, seed := range chimpGroupFuzzSeeds() {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in []byte) {
-		chimpGroupFuzzCheck(t, in)
+		if len(chimpGroupKernelsAtStart) == 0 {
+			chimpGroupFuzzCheck(t, in)
+
+			return
+		}
+		for _, kernel := range chimpGroupKernelsAtStart {
+			func() {
+				defer chimpGroupSelectKernel(t, kernel)()
+				chimpGroupFuzzCheck(t, in)
+			}()
+		}
 	})
 }
 
@@ -130,6 +141,11 @@ func FuzzChimpGroupDecode(f *testing.F) {
 // and that at least one of them leaves a lane for the scalar loop to finish,
 // so the fuzzer starts from inputs that reach both.
 func TestChimpGroup_FuzzSeedsEngage(t *testing.T) {
+	chimpGroupEachKernel(t, testChimpGroupFuzzSeedsEngage)
+}
+
+// testChimpGroupFuzzSeedsEngage is TestChimpGroup_FuzzSeedsEngage with the group decode on one kernel.
+func testChimpGroupFuzzSeedsEngage(t *testing.T) {
 	chimpGroupRequireKernel(t)
 	handedOff := 0
 	for k, seed := range chimpGroupFuzzSeeds() {

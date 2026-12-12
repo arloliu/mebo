@@ -13,7 +13,26 @@ package chimp
 //go:noescape
 func chimpGroupDecodeAVX512Asm(st *chimpGroupState, steps int, out *uint64) int
 
-// chimpGroupKernel runs the group decode kernel; the caller has checked chimpGroupAVX512.
+// chimpGroupDecodeAVX2Asm is the AVX2 kernel behind ColumnGroup.Decode, for a CPU without AVX-512 (needs AVX2 only).
+// Its arguments, its result and the state and rows it leaves are those of chimpGroupDecodeAVX512Asm,
+// for a caller that keeps steps at or below 64 and every lane's pos at or below its end; the assembly lists the rest.
+// It reads 16 bytes at any byte offset up to a lane's end, through the pointers in st.base.
+//
+//go:noescape
+func chimpGroupDecodeAVX2Asm(st *chimpGroupState, steps int, out *uint64) int
+
+// chimpGroupKernel runs the group decode kernel GroupKernel names.
+// With both gates false it completes no step, as the stub off amd64 does,
+// so no caller can reach an instruction the CPU lacks, whatever it checked first.
+// It tests the gates and calls each kernel directly:
+// through a function variable the state would escape, and the caller's ColumnGroup would move to the heap.
 func chimpGroupKernel(st *chimpGroupState, steps int, out *uint64) int {
-	return chimpGroupDecodeAVX512Asm(st, steps, out)
+	switch {
+	case chimpGroupAVX512:
+		return chimpGroupDecodeAVX512Asm(st, steps, out)
+	case chimpGroupAVX2:
+		return chimpGroupDecodeAVX2Asm(st, steps, out)
+	}
+
+	return 0
 }

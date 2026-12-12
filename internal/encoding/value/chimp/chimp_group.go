@@ -33,11 +33,22 @@ const (
 	chimpGroupRows = 64
 )
 
-// chimpGroupAVX512 enables the AVX-512 group decode kernel (chimp_decsimd_amd64.s) where the CPU supports it:
-// AVX-512 F, BW and DQ. It is always false off amd64.
-// GODEBUG=cpu.avx512dq=off or GODEBUG=cpu.avx512bw=off turns it off for a whole process.
-// Tests clear it to force the scalar path, and must not run in parallel while they do.
-var chimpGroupAVX512 = arch.X86HasAVX512DQ() && arch.X86HasAVX512BW()
+// The gates of the two group decode kernels (chimp_decsimd_amd64.s), set once from the CPU's features.
+// Both are always false off amd64.
+// Where both are true the AVX-512 kernel runs: GroupKernel and chimpGroupKernel ask chimpGroupAVX512 first.
+//
+// For a whole process, GODEBUG=cpu.avx512dq=off or GODEBUG=cpu.avx512bw=off turns the AVX-512 kernel off,
+// which on a CPU with AVX2 selects the AVX2 kernel,
+// and GODEBUG=cpu.avx2=off,cpu.avx512dq=off turns the group decode off.
+// On a CPU without AVX-512, GODEBUG=cpu.avx2=off is the whole switch.
+// cpu.avx2=off also turns off the AVX2 kernels of the timestamp codecs: no setting turns off this kernel alone.
+// Tests clear a gate to reach the other kernel, and must not run in parallel while they do.
+var (
+	// chimpGroupAVX512 enables the AVX-512 kernel where the CPU supports it: AVX-512 F, BW and DQ.
+	chimpGroupAVX512 = arch.X86HasAVX512DQ() && arch.X86HasAVX512BW()
+	// chimpGroupAVX2 enables the AVX2 kernel where the CPU supports it.
+	chimpGroupAVX2 = arch.X86HasAVX2()
+)
 
 // ColumnGroup is a group of up to eight Chimp columns to decode together.
 // The columns may lie in different buffers, which is what lets one metric's columns from several blobs share a call.
@@ -90,10 +101,22 @@ type chimpGroupState struct {
 	stored [8]uint64 // stored leading-zero count, 65 for none
 }
 
-// GroupDecodeEnabled reports whether ColumnGroup.Decode can use its AVX-512 kernel on this CPU.
+// GroupDecodeEnabled reports whether ColumnGroup.Decode can use a kernel on this CPU: GroupKernel names it.
 // When it is false, Decode still works and decodes every column with NumericChimpDecoder.DecodeAll.
 func GroupDecodeEnabled() bool {
-	return chimpGroupAVX512
+	return GroupKernel() != ""
+}
+
+// GroupKernel names the kernel Decode runs its groups through: "avx512", "avx2", or "" where it has none.
+func GroupKernel() string {
+	switch {
+	case chimpGroupAVX512:
+		return "avx512"
+	case chimpGroupAVX2:
+		return "avx2"
+	}
+
+	return ""
 }
 
 // decodeAllFrom is the loop of NumericChimpDecoder.DecodeAll, entered at a given state:
@@ -268,7 +291,7 @@ func (a *GroupAdmission) Enters() bool {
 func (g *ColumnGroup) decodeWith(n, minColumns, minLive, minBits int) {
 	var live [8]bool
 	nLive := 0
-	if chimpGroupAVX512 {
+	if GroupKernel() != "" {
 		live, nLive = g.admit(n, minColumns, minBits)
 	}
 

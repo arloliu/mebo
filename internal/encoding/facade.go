@@ -228,9 +228,15 @@ func NewChimpValState(data []byte) (ChimpValState, bool) {
 	return chimp.NewChimpValState(data)
 }
 
-// ChimpGroupDecodeEnabled reports whether ChimpColumnGroup can use its AVX-512 kernel on this CPU.
+// ChimpGroupDecodeEnabled reports whether ChimpColumnGroup can use a kernel on this CPU: ChimpGroupKernel names it.
 func ChimpGroupDecodeEnabled() bool {
 	return chimp.GroupDecodeEnabled()
+}
+
+// ChimpGroupKernel names the kernel ChimpColumnGroup runs its groups through:
+// "avx512", "avx2", or "" where it has none.
+func ChimpGroupKernel() string {
+	return chimp.GroupKernel()
 }
 
 // NewNumericALPEncoder creates an adaptive lossless floating-point encoder.
