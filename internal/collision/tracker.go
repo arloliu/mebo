@@ -7,18 +7,23 @@ import (
 // Tracker tracks metric names and detects hash collisions during encoding.
 // It maintains a map of hash-to-name mappings and an ordered list of names
 // for payload encoding when collisions are detected.
+//
+// The hash passed with a name must be a function of that name alone, as a metric ID is:
+// until two names share a hash, the tracker recognizes a name it has seen by its hash.
 type Tracker struct {
-	metricNames     map[uint64]string   // Hash → name mapping for collision detection
-	seenNames       map[string]struct{} // Set of every name seen, so an already-seen name is rejected as a duplicate
-	metricNamesList []string            // Ordered list for payload encoding
-	hasCollision    bool                // Whether a collision has been detected
+	metricNames map[uint64]string // Hash → the last name committed with it
+	// seenNames holds every name seen, and only once two names have shared a hash.
+	// Before that each name is the one metricNames holds for its hash, so that map answers "seen before".
+	// A name that shares a hash replaces the earlier one there, and from then on this set is what remembers it.
+	seenNames       map[string]struct{}
+	metricNamesList []string // Ordered list for payload encoding
+	hasCollision    bool     // Whether a collision has been detected
 }
 
 // NewTracker creates a new collision tracker.
 func NewTracker() *Tracker {
 	return &Tracker{
 		metricNames:     make(map[uint64]string),
-		seenNames:       make(map[string]struct{}),
 		metricNamesList: make([]string, 0),
 		hasCollision:    false,
 	}
@@ -41,29 +46,43 @@ func (t *Tracker) Probe(name string, hash uint64) (dupName bool, prospectiveColl
 		return false, false, errs.ErrInvalidMetricName
 	}
 
-	if _, seen := t.seenNames[name]; seen {
+	existingName, exists := t.metricNames[hash]
+	if exists && existingName == name {
 		return true, false, nil
 	}
 
-	if existingName, exists := t.metricNames[hash]; exists && existingName != name {
-		// A different name already owns this hash — a real collision would occur.
-		prospectiveCollision = true
+	if t.hasCollision {
+		if _, seen := t.seenNames[name]; seen {
+			return true, false, nil
+		}
 	}
 
-	return false, prospectiveCollision, nil
+	// A hash that is taken here is taken by a different name — a real collision would occur.
+	return false, exists, nil
 }
 
-// Commit records (name, hash) into the tracker, updating the collision flag,
-// the hash→name map, the seen-name set, and the ordered payload list. It is the
-// mutating half of the probe-then-commit split and must only be called after
-// Probe reports the name is not a duplicate.
+// Commit records (name, hash) into the tracker.
+// It updates the collision flag, the hash→name map and the ordered payload list.
+// Once two names have shared a hash, it updates the seen-name set as well.
+// It is the mutating half of the probe-then-commit split,
+// and it must only be called after Probe reports the name is not a duplicate.
 func (t *Tracker) Commit(name string, hash uint64) {
-	if existingName, exists := t.metricNames[hash]; exists && existingName != name {
+	if existingName, exists := t.metricNames[hash]; exists && existingName != name && !t.hasCollision {
+		// name takes the hash over from existingName, so the hashes no longer tell every seen name:
+		// start the set with the names committed so far.
 		t.hasCollision = true
+		if t.seenNames == nil {
+			t.seenNames = make(map[string]struct{}, len(t.metricNamesList)+1)
+		}
+		for _, seen := range t.metricNamesList {
+			t.seenNames[seen] = struct{}{}
+		}
 	}
 
 	t.metricNames[hash] = name
-	t.seenNames[name] = struct{}{}
+	if t.hasCollision {
+		t.seenNames[name] = struct{}{}
+	}
 	t.metricNamesList = append(t.metricNamesList, name)
 }
 
