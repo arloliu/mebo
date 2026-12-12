@@ -12,9 +12,10 @@ var (
 	// chimpGroupDecode makes materializeMetricCore decode a metric's Chimp value columns in groups of up to eight members,
 	// when at least ienc.ChimpGroupMinColumns Chimp members hold the metric.
 	// Off, every column is decoded in its member's turn.
-	// It is on where the group decode has a kernel, AVX-512 or AVX2 (ienc.ChimpGroupKernel names it).
-	// GODEBUG=cpu.avx2=off,cpu.avx512dq=off turns it off for a whole process;
-	// cpu.avx512dq=off alone selects the AVX2 kernel on a CPU that has AVX2.
+	// It is on where the group decode has a kernel, AVX2 or AVX-512 (ienc.ChimpGroupKernel names it).
+	// A CPU with AVX2 runs the AVX2 kernel.
+	// GODEBUG=cpu.avx2=off selects the AVX-512 kernel on a CPU with AVX-512 DQ and BW,
+	// and GODEBUG=cpu.avx2=off,cpu.avx512dq=off turns it off for a whole process.
 	// Tests set or clear it to force either loop, and must not run in parallel while they do.
 	chimpGroupDecode = ienc.ChimpGroupDecodeEnabled()
 

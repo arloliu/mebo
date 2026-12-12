@@ -50,7 +50,7 @@ jobs:
     # so this step reports what the runner has and, where it has them, fails if a kernel test skips.
     # The Chimp group decode has two kernels.
     # A runner with AVX-512 DQ and BW checks both:
-    # the AVX-512 kernel as it is, and the AVX2 kernel in processes that mask DQ off.
+    # the AVX2 kernel as it is, and the AVX-512 kernel in processes that mask AVX2 off.
     # A runner with AVX2 and no AVX-512 checks the AVX2 kernel, and is the only run on a CPU that cannot execute AVX-512:
     # the flags printed here, read from /proc/cpuinfo and so unmasked, show which kind of runner took the job.
     - name: AVX-512 ALP kernels and Chimp group kernels (when the runner supports them)
@@ -66,9 +66,9 @@ jobs:
         done
         K='./internal/encoding/value/chimp/ ./blob/'
         if grep -qw avx512dq /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo; then
-          MEBO_REQUIRE_CHIMP_KERNEL=avx512 go test $K -count=1 -run 'ChimpGroup'
-          GODEBUG=cpu.avx512dq=off MEBO_REQUIRE_CHIMP_KERNEL=avx2 go test $K -count=1 -run 'ChimpGroup'
-          echo "CI checked the Chimp group kernels avx512 and avx2."
+          MEBO_REQUIRE_CHIMP_KERNEL=avx2 go test $K -count=1 -run 'ChimpGroup'
+          GODEBUG=cpu.avx2=off MEBO_REQUIRE_CHIMP_KERNEL=avx512 go test $K -count=1 -run 'ChimpGroup'
+          echo "CI checked the Chimp group kernels avx2 and avx512."
         elif grep -qw avx2 /proc/cpuinfo; then
           MEBO_REQUIRE_CHIMP_KERNEL=avx2 go test $K -count=1 -run 'ChimpGroup'
           echo "CI checked the Chimp group kernel avx2, on a CPU without AVX-512 DQ and BW."

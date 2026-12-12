@@ -35,16 +35,17 @@ const (
 
 // The gates of the two group decode kernels (chimp_decsimd_amd64.s), set once from the CPU's features.
 // Both are always false off amd64.
-// Where both are true the AVX-512 kernel runs: GroupKernel and chimpGroupKernel ask chimpGroupAVX512 first.
+// Where both are true the AVX2 kernel runs: GroupKernel and chimpGroupKernel ask chimpGroupAVX2 first.
 //
-// For a whole process, GODEBUG=cpu.avx512dq=off or GODEBUG=cpu.avx512bw=off turns the AVX-512 kernel off,
-// which on a CPU with AVX2 selects the AVX2 kernel,
+// For a whole process, GODEBUG=cpu.avx2=off turns the AVX2 kernel off,
+// which on a CPU with AVX-512 DQ and BW selects the AVX-512 kernel,
 // and GODEBUG=cpu.avx2=off,cpu.avx512dq=off turns the group decode off.
 // On a CPU without AVX-512, GODEBUG=cpu.avx2=off is the whole switch.
 // cpu.avx2=off also turns off the AVX2 kernels of the timestamp codecs: no setting turns off this kernel alone.
 // Tests clear a gate to reach the other kernel, and must not run in parallel while they do.
 var (
 	// chimpGroupAVX512 enables the AVX-512 kernel where the CPU supports it: AVX-512 F, BW and DQ.
+	// The kernel runs only where chimpGroupAVX2 is false.
 	chimpGroupAVX512 = arch.X86HasAVX512DQ() && arch.X86HasAVX512BW()
 	// chimpGroupAVX2 enables the AVX2 kernel where the CPU supports it.
 	chimpGroupAVX2 = arch.X86HasAVX2()
@@ -107,13 +108,14 @@ func GroupDecodeEnabled() bool {
 	return GroupKernel() != ""
 }
 
-// GroupKernel names the kernel Decode runs its groups through: "avx512", "avx2", or "" where it has none.
+// GroupKernel names the kernel Decode runs its groups through:
+// "avx2", "avx512" where the AVX2 kernel is off, or "" where it has none.
 func GroupKernel() string {
 	switch {
-	case chimpGroupAVX512:
-		return "avx512"
 	case chimpGroupAVX2:
 		return "avx2"
+	case chimpGroupAVX512:
+		return "avx512"
 	}
 
 	return ""

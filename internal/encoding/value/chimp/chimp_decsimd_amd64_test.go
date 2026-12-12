@@ -124,10 +124,11 @@ func chimpGroupGuardPageGroups(t *testing.T, pages [8][]byte, tail func(shortest
 	}
 }
 
-// TestChimpGroup_GODEBUG runs child processes with CPU features masked off,
+// TestChimpGroup_GODEBUG runs child processes, one with no CPU feature masked off and the others with some,
 // and requires the kernel each of them dispatches to:
 //
 //	GODEBUG                         a CPU with AVX-512 and AVX2   a CPU with AVX2 only
+//	no cpu. option                  avx2                          avx2
 //	cpu.avx512dq=off                avx2                          avx2
 //	cpu.avx512bw=off                avx2                          avx2
 //	cpu.avx2=off                    avx512                        none
@@ -148,7 +149,7 @@ func TestChimpGroup_GODEBUG(t *testing.T) {
 	}
 	var column int
 	switch {
-	case slices.Equal(chimpGroupKernelsAtStart, []string{"avx512", "avx2"}):
+	case slices.Equal(chimpGroupKernelsAtStart, []string{"avx2", "avx512"}):
 		column = 0
 	case slices.Equal(chimpGroupKernelsAtStart, []string{"avx2"}):
 		column = 1
@@ -159,6 +160,7 @@ func TestChimpGroup_GODEBUG(t *testing.T) {
 		godebug string
 		want    [2]string
 	}{
+		{"", [2]string{"avx2", "avx2"}},
 		{"cpu.avx512dq=off", [2]string{"avx2", "avx2"}},
 		{"cpu.avx512bw=off", [2]string{"avx2", "avx2"}},
 		{"cpu.avx2=off", [2]string{"avx512", "none"}},
