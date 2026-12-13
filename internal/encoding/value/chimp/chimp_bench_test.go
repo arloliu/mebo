@@ -533,7 +533,7 @@ func BenchmarkChimpMix(b *testing.B) {
 					run(b, func(set *chimpMixSet) {
 						for _, col := range set.cols {
 							enc.WriteSlice(col)
-							enc.flushBits()
+							enc.Bytes()
 							enc.Reset()
 						}
 						enc.buf.B = enc.buf.B[:0]
@@ -545,7 +545,7 @@ func BenchmarkChimpMix(b *testing.B) {
 							for _, v := range col {
 								enc.Write(v)
 							}
-							enc.flushBits()
+							enc.Bytes()
 							enc.Reset()
 						}
 						enc.buf.B = enc.buf.B[:0]
@@ -578,6 +578,89 @@ func BenchmarkChimpMix(b *testing.B) {
 				})
 
 				benchmarkFloatSink = sum
+			})
+		}
+	}
+}
+
+// BenchmarkChimpEncodeShapes times the encoder on columns of one value shape, and on the mix of the four,
+// written whole with WriteSlice and one value at a time with Write.
+// The shapes are the kinds of generateChimpMixColumn:
+// "gauge" is its two-decimal gauge, "counter" its integer counter,
+// "sparse" its near-constant column and "fullprec" its full-precision gauge;
+// "mix" takes the 100 slots in turn, as BenchmarkChimpMix does.
+// An operation encodes 100 columns of n values into one buffer, on an encoder of the row's own.
+// A row cycles through at least chimpMixFreshMin points, every column from a seed of its own:
+// a branch predictor learns a shorter fixture, and the times then come out too low.
+// Both methods end a column as the blob encoder ends a metric, with Bytes and Reset,
+// so the two rows of a shape and a count differ only in how the values reach the encoder.
+// A row builds the columns of its own shape and count and no others.
+func BenchmarkChimpEncodeShapes(b *testing.B) {
+	long := []int{10, 30, 150}
+	shapes := []struct {
+		name   string
+		slot   func(column int) int // the slot of generateChimpMixColumn that gives the column its kind
+		counts []int
+	}{
+		{name: "mix", slot: func(column int) int { return column }, counts: []int{1, 2, 3, 4, 10, 30, 150}},
+		{name: "gauge", slot: func(int) int { return 0 }, counts: long},
+		{name: "counter", slot: func(int) int { return 40 }, counts: long},
+		{name: "sparse", slot: func(int) int { return 60 }, counts: long},
+		{name: "fullprec", slot: func(int) int { return 80 }, counts: long},
+	}
+	for _, shape := range shapes {
+		for _, n := range shape.counts {
+			b.Run(fmt.Sprintf("%s/n%d", shape.name, n), func(b *testing.B) {
+				sets := make([][][]float64, (chimpMixFreshMin+chimpMixSetColumns*n-1)/(chimpMixSetColumns*n))
+				points := 0
+				for s := range sets {
+					sets[s] = make([][]float64, chimpMixSetColumns)
+					for c := range sets[s] {
+						sets[s][c] = generateChimpMixColumn(shape.slot(c), n, int64(s*chimpMixSetColumns+c))
+						points += len(sets[s][c])
+					}
+				}
+				if points < chimpMixFreshMin {
+					b.Fatalf("the row holds %d points, want at least %d", points, chimpMixFreshMin)
+				}
+
+				// run cycles through the sets, one set per operation, and empties the buffer after each.
+				run := func(b *testing.B, encode func(enc *NumericChimpEncoder, set [][]float64)) {
+					enc := NewNumericChimpEncoder()
+					defer enc.Finish()
+					enc.buf.Grow(chimpMixSetColumns*n*10 + 64)
+
+					b.ReportAllocs()
+					next := 0
+					for b.Loop() {
+						encode(enc, sets[next])
+						enc.buf.B = enc.buf.B[:0]
+						if next++; next == len(sets) {
+							next = 0
+						}
+					}
+				}
+
+				b.Run("WriteSlice", func(b *testing.B) {
+					run(b, func(enc *NumericChimpEncoder, set [][]float64) {
+						for _, col := range set {
+							enc.WriteSlice(col)
+							enc.Bytes()
+							enc.Reset()
+						}
+					})
+				})
+				b.Run("Write", func(b *testing.B) {
+					run(b, func(enc *NumericChimpEncoder, set [][]float64) {
+						for _, col := range set {
+							for _, v := range col {
+								enc.Write(v)
+							}
+							enc.Bytes()
+							enc.Reset()
+						}
+					})
+				})
 			})
 		}
 	}

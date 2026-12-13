@@ -1172,6 +1172,10 @@ func BenchmarkNumericEncoder_ConsumerWrite(b *testing.B) {
 		{name: "names-tags-256x10", metrics: 256, points: 10, tags: true},
 		{name: "ids-256x10", metrics: 256, points: 10, id: hashedID},
 		{name: "ascending-ids-256x10", metrics: 256, points: 10, id: ascendingID},
+		// Metrics of one to three points, where what a metric costs beyond its points shows most.
+		{name: "names-256x1", metrics: 256, points: 1},
+		{name: "names-256x2", metrics: 256, points: 2},
+		{name: "names-256x3", metrics: 256, points: 3},
 	}
 	for _, row := range rows {
 		b.Run(row.name, func(b *testing.B) {
