@@ -57,6 +57,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the DeltaPacked timestamp decode kernel on a CPU without AVX-512 VBMI,
   and the delta-of-delta kernel of the Delta and DeltaPacked timestamp encoders on a CPU without AVX-512.
   `cpu.avx512dq=off` turns off the ALP kernels, as before.
+- **Writing Chimp values is faster, point by point (8% to 26% for whole blobs) and in slices.**
+  A scalar kernel encodes Chimp values in runs, with BMI1 and BMI2 instructions and no vector register.
+  `AddDataPoints` hands it a metric's values at once.
+  For `AddDataPoint` the Chimp encoder keeps up to 64 values in a buffer of its own and hands them to the kernel together,
+  and `AddDataPoint` now calls the Chimp encoder by its type, so that the compiler inlines the store.
+  A whole blob written the way a metrics consumer writes it,
+  each metric started by its name and given its points one `AddDataPoint` at a time,
+  takes from 88.61 to 81.68 µs for 256 metrics of 10 points (7.8% faster),
+  from 59.59 to 49.21 µs for 100 metrics of 30 points (17.4%),
+  and from 3.018 to 2.232 ms for 2,000 metrics of 100 points (26.1%).
+  256 metrics of 10 points are 8.0% faster with tags, 9.1% started by hashed IDs and 10.2% by ascending IDs
+  (V2 layout, shared DeltaPacked timestamps, no timestamp or value compression, tags compressed with Zstd;
+  per 100 metrics 35 gauges, 20 counters, 18 near-constant and 27 full-precision columns,
+  and a different blob on every operation).
+  100 metrics of 50 points,
+  in four value patterns (integers, two decimals, full precision, two decimals with an occasional outlier),
+  are 9.9% to 15.7% faster point by point and 19.3% to 28.5% faster through `AddDataPoints`;
+  with 513 points, two decimals and full precision are 20.4% and 20.0% faster point by point,
+  and 33.6% and 37.1% through `AddDataPoints`
+  (DeltaPacked timestamps, the encoder's other defaults).
+  All figures are layout-averaged (four code layouts, three rounds each) on a Ryzen 9 9950X3D, a Zen 5.
+  Gorilla, ALP and Raw values are unchanged, within 1.3% (point by point, 50 mixed values per metric).
+  The API and the encoded bytes are unchanged:
+  tests compare the encoder's state with the previous loop's after every call that leaves no value waiting,
+  and compare whole blobs encoded with the kernel and without it.
+  The number of allocations is unchanged;
+  each encoder holds the buffer of 64 values,
+  about 570 bytes more per blob:
+  0.1% to 1.5% more bytes allocated in these rows, and 1% fewer for 2,000 metrics of 100 points.
+  Nothing was measured on an Intel CPU,
+  and nothing on Intel's Gracemont efficiency cores, which the kernel is written for.
+  For Gracemont there is a count alone:
+  one value takes 54 instructions in the kernel against 81 in the previous loop,
+  and every instruction on that path that was looked up is one micro-operation there.
+  A core that issues fewer micro-operations a cycle than the Zen 5 has less room to overlap them,
+  so the gain there is likely smaller.
+- **Very short Chimp columns cost a little more.**
+  In the codec, 100 columns of one value written with `WriteSlice` go from 341.9 to 659.7 ns,
+  about 3 ns more per column (93% slower);
+  two values take 24% more and three values 12% more;
+  written with `Write`, one, two and three values take 61%, 28% and 14% more.
+  These are merged medians over the four code layouts.
+  Columns of four values written with `WriteSlice` are 4.6% faster merged,
+  and from 10 values on both methods are 15% to 71% faster merged,
+  except a sparse column of 10 values written with `WriteSlice`, which is unchanged merged.
+  One code layout of the four is much slower on three `WriteSlice` rows:
+  three values about 64% slower, four values about 34% and sparse columns of 10 values about 24%.
+  The cost is not the kernel's:
+  with the kernel switched off, 100 columns of one value written with `WriteSlice` still go from 343.0 to 553.9 ns.
+  In whole blobs, 256 metrics of one, two and three points are 0.9%, 0.6% and 0.7% slower.
+- **`GODEBUG=cpu.bmi2=off` (or `cpu.bmi1=off`) turns the Chimp encode kernel off.**
+  The kernel runs on a CPU that reports BMI1 and BMI2, which every CPU with AVX2 does;
+  without them, or with the switch, Chimp values go through the previous loop.
+  `cpu.bmi2=off` is a setting of the Go runtime, not of the kernel:
+  nothing else in mebo reads it,
+  but Go's own `math/big`, SHA-1, SHA-256, SHA-512 and ChaCha20-Poly1305 can choose slower code under it
+  (SHA-1 and SHA-256 do not change where the CPU has SHA-NI, as of Go 1.26.7).
+  With the kernel off, the whole-blob rows above are within 1.3% of before.
+  Point by point, 50 full-precision and 50 mixed values per metric are 3.4% and 4.2% slower,
+  and 513 full-precision values 3.1%;
+  `AddDataPoints` of integers is 2.6% slower.
+  In the codec, `Write` is 2.0% to 17.5% slower on columns of 10 values or more,
+  and 8% to 54% slower on columns of one to four values.
 
 ## [1.16.1] - 2026-12-12
 
