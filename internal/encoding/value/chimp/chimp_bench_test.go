@@ -69,7 +69,9 @@ var benchmarkFloatSink float64
 
 func buildChimpDataset(name string, values []float64) chimpBenchDataset {
 	encoder := NewNumericChimpEncoder()
-	encoder.WriteSlice(values)
+	// Without the encode kernel, which gives the same bytes:
+	// this runs at package initialisation, before any test, so a broken kernel fails its own tests and not the process.
+	chimpEncodeWithoutKernel(func() { encoder.WriteSlice(values) })
 	encoded := slices.Clone(encoder.Bytes())
 	encoder.Finish()
 
@@ -625,6 +627,7 @@ func BenchmarkChimpEncodeShapes(b *testing.B) {
 				}
 
 				// run cycles through the sets, one set per operation, and empties the buffer after each.
+				// After the timed loop it reports the encode kernel's calls per column, which the encoder counts.
 				run := func(b *testing.B, encode func(enc *NumericChimpEncoder, set [][]float64)) {
 					enc := NewNumericChimpEncoder()
 					defer enc.Finish()
@@ -639,6 +642,7 @@ func BenchmarkChimpEncodeShapes(b *testing.B) {
 							next = 0
 						}
 					}
+					b.ReportMetric(float64(enc.kernelCalls)/float64(b.N)/chimpMixSetColumns, "kernel-calls/col")
 				}
 
 				b.Run("WriteSlice", func(b *testing.B) {

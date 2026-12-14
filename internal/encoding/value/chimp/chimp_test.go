@@ -1072,7 +1072,9 @@ func TestNumericChimpEncoder_ReferenceParity(t *testing.T) {
 // a bulk write into an empty buffer reserves exactly len(values)*10+16 bytes,
 // and each scalar write starts with exactly the 16 bytes Write reserves.
 // Spilling past the reservation would panic on the bounds check.
+// These are properties of the loop that runs without the encode kernel, so the test clears the kernel's gate.
 func TestNumericChimpEncoder_TightCapacity(t *testing.T) {
+	chimpEncodeClearGate(t)
 	tests := []struct {
 		name     string
 		values   []float64

@@ -75,6 +75,19 @@ jobs:
         else
           echo "This runner lacks AVX2: CI checked the scalar Chimp group decode only."
         fi
+    # The Chimp encode kernel needs BMI1 and BMI2.
+    # Where the runner has both, the encode tests fail rather than skip if the process starts without the kernel.
+    - name: Chimp encode kernel (when the runner supports it)
+      run: |
+        for flag in bmi1 bmi2; do
+          if grep -qw "$flag" /proc/cpuinfo; then echo "$flag: yes"; else echo "$flag: no"; fi
+        done
+        if grep -qw bmi1 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo; then
+          MEBO_REQUIRE_CHIMP_ENCODE_KERNEL=1 go test ./internal/encoding/value/chimp/ -count=1 -run 'ChimpEncode'
+          echo "CI checked the Chimp encode kernel."
+        else
+          echo "This runner lacks BMI1 or BMI2: CI checked today's Chimp encoding loop only."
+        fi
 
   fuzz:
     name: Fuzz

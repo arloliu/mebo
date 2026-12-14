@@ -17,6 +17,10 @@ const (
 	// the trailing-zero-optimized encoding path. Values with more trailing zeros
 	// than this threshold store only the significant bits, achieving better compression.
 	chimpTrailingThreshold = 6
+
+	// chimpEncodeMinValues is the shortest run the encode kernel takes; a shorter one goes through writeValue.
+	// A run is what follows a column's first value in one call.
+	chimpEncodeMinValues = 3
 )
 
 // chimpLeadingRepresentation maps actual leading zero counts (0-63) to 3-bit bucket indices (0-7).
@@ -85,8 +89,9 @@ type NumericChimpEncoder struct {
 	storedLeadingZeros int    // Leading zeros from previous XOR (rounded to bucket boundary)
 	firstValue         bool   // True if this is the first value
 
-	// Offset: 64, cold path field
-	buf *pool.ByteBuffer // Byte buffer for storing encoded data
+	// Offset: 64, cold path fields
+	buf         *pool.ByteBuffer // Byte buffer for storing encoded data
+	kernelCalls int              // calls of the assembly kernel, for tests, as the group decoder counts its own
 }
 
 var _ encoding.ColumnarEncoder[float64] = (*NumericChimpEncoder)(nil)
@@ -142,6 +147,23 @@ func (e *NumericChimpEncoder) WriteSlice(values []float64) {
 	}
 
 	if len(values) == 0 {
+		return
+	}
+
+	// With the encode kernel, a column's first value is written as Write writes it,
+	// and the rest go to chimpEncodeRun.
+	if chimpEncodeKernelOn {
+		if e.firstValue {
+			e.buf.Grow(16)
+			e.count++
+			valBits := math.Float64bits(values[0])
+			e.firstValue = false
+			e.prevValue = valBits
+			e.appendBits(valBits, 64)
+			values = values[1:]
+		}
+		e.chimpEncodeRun(values)
+
 		return
 	}
 
@@ -219,6 +241,21 @@ func (e *NumericChimpEncoder) Finish() {
 
 	pool.PutBlobBuffer(e.buf)
 	e.buf = nil
+}
+
+// chimpEncodeRun encodes values, none of them the column's first, and counts them.
+// A run shorter than chimpEncodeMinValues goes through writeValue, the rest through the encode kernel.
+func (e *NumericChimpEncoder) chimpEncodeRun(values []float64) {
+	e.count += len(values)
+	if len(values) < chimpEncodeMinValues {
+		e.buf.Grow(len(values) * 16)
+		for _, v := range values {
+			e.writeValue(math.Float64bits(v))
+		}
+
+		return
+	}
+	e.chimpEncodeKernel(values)
 }
 
 // writeValue encodes a value using Chimp's XOR compression with leading-zero bucketing

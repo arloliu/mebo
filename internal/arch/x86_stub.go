@@ -38,3 +38,9 @@ func X86HasPOPCNT() bool {
 func X86HasAVX512VBMI() bool {
 	return false
 }
+
+// X86HasBMI2 reports whether the current x86 CPU supports the BMI1 and BMI2 instructions.
+// Always returns false on non-amd64 platforms.
+func X86HasBMI2() bool {
+	return false
+}
