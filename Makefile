@@ -12,7 +12,7 @@ ENCODING_PKG    := ./internal/encoding/...
 FUZZ_TARGETS    := ./blob:FuzzNumericDecoder ./blob:FuzzTextDecoder ./blob:FuzzStripMetricNames \
                    ./blob:FuzzNumericBlobSetMaterializeMetric ./blob:FuzzExtractNumeric ./blob:FuzzExtractText \
                    ./internal/encoding/fused:FuzzFusedDecoders ./internal/encoding/value/alp:FuzzALPDecode \
-                   ./internal/encoding/value/chimp:FuzzChimpGroupDecode
+                   ./internal/encoding/value/chimp:FuzzChimpGroupDecode ./internal/encoding/value/chimp:FuzzChimpEncodeKernel
 FUZZ_TIME       ?= 30s
 
 # Source files

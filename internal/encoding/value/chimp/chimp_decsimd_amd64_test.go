@@ -4,6 +4,7 @@ package chimp
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +37,89 @@ func chimpGroupGuardedPayloads(t *testing.T) (pages [8][]byte) {
 	}
 
 	return pages
+}
+
+// chimpGuardedTail maps enough readable pages for size bytes, followed by a PROT_NONE page,
+// and returns the last size bytes before that page: nothing after the slice's end can be read or written.
+func chimpGuardedTail(t *testing.T, size int) []byte {
+	t.Helper()
+	page := syscall.Getpagesize()
+	readable := (size + page - 1) / page * page
+	mem, err := syscall.Mmap(-1, 0, readable+page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := syscall.Munmap(mem); err != nil {
+			t.Errorf("munmap: %v", err)
+		}
+	})
+	require.NoError(t, syscall.Mprotect(mem[readable:], syscall.PROT_NONE))
+
+	return mem[readable-size : readable : readable]
+}
+
+// TestChimpEncode_StoreFootprint calls the encode assembly with dst poisoned with 0xFF and ending at a PROT_NONE page,
+// and its values ending at another.
+// The page is placed where the furthest store ends: the largest, over the column's records,
+// of the record's write position plus 16 for a non-zero XOR or 8 for a zero one,
+// from the reference's record sizes and the pending bits on entry.
+// Columns: zero XORs only; one non-zero value; a short record followed by a zero XOR,
+// whose first store ends at 16 and its last at 9; and the alternating columns of 69 and 61 bits and of 68 and 69;
+// with 0 and 7 pending bits, and of 1, 2, 63, 64 and 1,000 values.
+// The bytes written must equal the reference's in bytes, so a store that was dropped leaves its poison showing.
+func TestChimpEncode_StoreFootprint(t *testing.T) {
+	chimpEncodeRequireKernel(t)
+	type column struct {
+		name   string
+		prev   uint64
+		values []float64
+	}
+	negZero := math.Copysign(0, -1) // 0x8000000000000000: after a previous value of zero, a 12-bit record
+	columns := []column{{name: "short record then a zero XOR", values: []float64{negZero, negZero}}}
+	for _, n := range []int{1, 2, 63, 64, 1000} {
+		bucket, spill := chimpBucketSwitchValues(n+1), chimpMaxSpillValues(n+1)
+		columns = append(columns,
+			column{fmt.Sprintf("zero XORs, %d", n), math.Float64bits(2.5), slices.Repeat([]float64{2.5}, n)},
+			column{fmt.Sprintf("69 and 61 bits, %d", n), math.Float64bits(bucket[0]), bucket[1:]},
+			column{fmt.Sprintf("68 and 69 bits, %d", n), math.Float64bits(spill[0]), spill[1:]},
+		)
+	}
+	rng := rand.New(rand.NewSource(0xc41e))
+	for _, c := range columns {
+		for _, pending := range []int{0, 7} {
+			st := chimpEncodeKernelState{bitBuf: chimpEncodePending(rng, pending), prevValue: c.prev, bitCount: pending, storedLeadingZeros: 65}
+			want, ws, records := chimpEncodeReferenceBytes(st, c.values)
+			furthest, pos, prev := 0, pending, st.prevValue
+			for i, bits := range records {
+				store := 16
+				if math.Float64bits(c.values[i]) == prev {
+					store = 8
+				}
+				furthest = max(furthest, pos/8+store)
+				pos += bits
+				prev = math.Float64bits(c.values[i])
+			}
+			require.LessOrEqual(t, furthest, chimpEncodeBound(len(c.values)), "%s: the bound", c.name)
+			if c.name == columns[0].name && pending == 0 {
+				require.Equal(t, []int{12, 2}, records, "%s: record sizes", c.name)
+				require.Equal(t, 16, furthest, "%s: the furthest store", c.name)
+			}
+
+			dst := chimpGuardedTail(t, furthest)
+			for i := range dst {
+				dst[i] = 0xFF
+			}
+			srcBytes := chimpGuardedTail(t, 8*len(c.values))
+			src := unsafe.Slice((*float64)(unsafe.Pointer(&srcBytes[0])), len(c.values))
+			copy(src, c.values)
+
+			e := &NumericChimpEncoder{bitBuf: st.bitBuf, prevValue: st.prevValue, bitCount: st.bitCount, storedLeadingZeros: st.storedLeadingZeros}
+			got := chimpEncodeCall(e, dst, src)
+			name := fmt.Sprintf("%s, %d pending bits", c.name, pending)
+			require.Equal(t, len(want), got, "%s: bytes returned", name)
+			require.Equal(t, want, dst[:got], "%s: bytes at dst", name)
+			require.Equal(t, ws, chimpEncodeKernelStateOf(e), "%s: state", name)
+		}
+	}
 }
 
 // TestChimpGroup_GuardPage ends every lane's payload immediately before a PROT_NONE page.

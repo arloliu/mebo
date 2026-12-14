@@ -43,3 +43,11 @@ func X86HasPOPCNT() bool {
 func X86HasAVX512VBMI() bool {
 	return cpu.X86.HasAVX512 && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VBMI
 }
+
+// X86HasBMI2 reports whether the current x86 CPU supports the BMI1 and BMI2 instructions.
+// The Chimp encode kernel needs both: TZCNT from BMI1, and SHLX, SHRX and RORX from BMI2.
+// Real CPUs that report BMI2 also report BMI1,
+// but both are checked so the gate never enables the kernel on a core missing either.
+func X86HasBMI2() bool {
+	return cpu.X86.HasBMI1 && cpu.X86.HasBMI2
+}
