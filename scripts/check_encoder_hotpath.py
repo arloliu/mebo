@@ -9,9 +9,10 @@ check reads the -gcflags=-m and -gcflags=-S output of one encoder package (scrip
 and requires that:
   - every e.appendBits call in SOURCE is reported as inlined, matched by line and column;
   - the assembly holds the bodies of appendBits, writeValue, Write and WriteSlice,
-    and for Chimp also chimpEncodeRun and chimpEncodeKernel, which WriteSlice encodes through;
+    and for Chimp also chimpEncodeRun and chimpEncodeKernel, which WriteSlice encodes through,
+    and chimpEncodeDrain, which encodes the values Write keeps waiting;
   - appendBits and writeValue call no gcWriteBarrier;
-  - Write and WriteSlice, and Chimp's chimpEncodeRun and chimpEncodeKernel,
+  - Write and WriteSlice, and Chimp's chimpEncodeRun, chimpEncodeKernel and chimpEncodeDrain,
     call gcWriteBarrier only from ByteBuffer.Grow (byte_buffer_pool.go).
 Only instruction records count; relocation records ("rel ... gcWriteBarrier") repeat them without a source position.
 """
@@ -23,7 +24,7 @@ REQUIRED_FUNCS = ('appendBits', 'writeValue', 'Write', 'WriteSlice')
 NO_BARRIER_FUNCS = ('appendBits', 'writeValue')
 GROW_ONLY_FUNCS = ('Write', 'WriteSlice')
 # Methods a codec encodes values through besides those above: they must exist and are held to the Grow-only rule.
-CODEC_GROW_ONLY_FUNCS = {'gorilla': (), 'chimp': ('chimpEncodeRun', 'chimpEncodeKernel')}
+CODEC_GROW_ONLY_FUNCS = {'gorilla': (), 'chimp': ('chimpEncodeRun', 'chimpEncodeKernel', 'chimpEncodeDrain')}
 GROW_FILE = 'byte_buffer_pool.go'
 
 # A text symbol header: "<pkg>.(*Type).Method STEXT ...".
