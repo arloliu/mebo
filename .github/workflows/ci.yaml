@@ -84,6 +84,7 @@ jobs:
         done
         if grep -qw bmi1 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo; then
           MEBO_REQUIRE_CHIMP_ENCODE_KERNEL=1 go test ./internal/encoding/value/chimp/ -count=1 -run 'ChimpEncode'
+          MEBO_REQUIRE_CHIMP_ENCODE_KERNEL=1 go test ./blob/ -count=1 -run '^TestNumericEncoder_ChimpKernelBytes$'
           echo "CI checked the Chimp encode kernel."
         else
           echo "This runner lacks BMI1 or BMI2: CI checked today's Chimp encoding loop only."

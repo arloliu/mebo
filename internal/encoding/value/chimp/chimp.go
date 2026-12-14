@@ -21,6 +21,11 @@ const (
 	// chimpEncodeMinValues is the shortest run the encode kernel takes; a shorter one goes through writeValue.
 	// A run is what follows a column's first value in one call.
 	chimpEncodeMinValues = 3
+
+	// chimpEncodeDirectValues is how many of a column's values Write encodes at once with the encode kernel's gate true,
+	// counted with those WriteSlice encoded;
+	// Write keeps every later value in the encoder's pending buffer and encodes them in runs.
+	chimpEncodeDirectValues = 1
 )
 
 // chimpLeadingRepresentation maps actual leading zero counts (0-63) to 3-bit bucket indices (0-7).
@@ -92,6 +97,11 @@ type NumericChimpEncoder struct {
 	// Offset: 64, cold path fields
 	buf         *pool.ByteBuffer // Byte buffer for storing encoded data
 	kernelCalls int              // calls of the assembly kernel, for tests, as the group decoder counts its own
+
+	// Values Write took with the encode kernel's gate true and has not encoded yet.
+	// They are counted in npending until chimpEncodeDrain encodes them, and in count after.
+	pending  [64]float64
+	npending int
 }
 
 var _ encoding.ColumnarEncoder[float64] = (*NumericChimpEncoder)(nil)
@@ -113,11 +123,24 @@ func NewNumericChimpEncoder() *NumericChimpEncoder {
 
 // Write encodes a single float64 value using Chimp compression.
 //
+// With the encode kernel, a value after a column's first is kept in a buffer of 64,
+// and the buffer is encoded in one run when it fills or when Bytes, Size, Reset or WriteSlice is called.
+//
 // Parameters:
 //   - val: The float64 value to encode
 func (e *NumericChimpEncoder) Write(val float64) {
 	if e.buf == nil {
 		panic("encoder already finished - cannot write values after Finish()")
+	}
+
+	if chimpEncodeKernelOn && e.count >= chimpEncodeDirectValues {
+		e.pending[e.npending] = val
+		e.npending++
+		if e.npending == len(e.pending) {
+			e.chimpEncodeDrain()
+		}
+
+		return
 	}
 
 	e.count++
@@ -146,6 +169,8 @@ func (e *NumericChimpEncoder) WriteSlice(values []float64) {
 		panic("encoder already finished - cannot write values after Finish()")
 	}
 
+	// The values Write left waiting are encoded first, even for an empty slice.
+	e.chimpEncodeDrain()
 	if len(values) == 0 {
 		return
 	}
@@ -194,6 +219,7 @@ func (e *NumericChimpEncoder) Bytes() []byte {
 		panic("encoder already finished - cannot access bytes after Finish()")
 	}
 
+	e.chimpEncodeDrain()
 	if e.bitCount > 0 {
 		e.flushBits()
 	}
@@ -206,7 +232,7 @@ func (e *NumericChimpEncoder) Bytes() []byte {
 // Returns:
 //   - int: Number of float64 values written since last Finish
 func (e *NumericChimpEncoder) Len() int {
-	return e.count
+	return e.count + e.npending
 }
 
 // Size returns the size in bytes of the encoded data.
@@ -218,11 +244,14 @@ func (e *NumericChimpEncoder) Size() int {
 		panic("encoder already finished - cannot access size after Finish()")
 	}
 
+	e.chimpEncodeDrain()
+
 	return e.buf.Len()
 }
 
 // Reset clears the encoder state for reuse while retaining accumulated data.
 func (e *NumericChimpEncoder) Reset() {
+	e.chimpEncodeDrain()
 	e.bitBuf = 0
 	e.bitCount = 0
 	e.count = 0
@@ -235,12 +264,26 @@ func (e *NumericChimpEncoder) Reset() {
 //
 // After calling Finish(), the encoder is no longer usable.
 func (e *NumericChimpEncoder) Finish() {
+	// Values still waiting are dropped with the buffer, and stay counted, as encoded ones are.
+	e.count += e.npending
+	e.npending = 0
 	if e.buf == nil {
 		return
 	}
 
 	pool.PutBlobBuffer(e.buf)
 	e.buf = nil
+}
+
+// chimpEncodeDrain encodes the values Write left waiting, and moves their count from npending to count.
+// With none waiting it returns before it touches the buffer, which Finish may have released.
+func (e *NumericChimpEncoder) chimpEncodeDrain() {
+	if e.npending == 0 {
+		return
+	}
+	n := e.npending
+	e.npending = 0
+	e.chimpEncodeRun(e.pending[:n])
 }
 
 // chimpEncodeRun encodes values, none of them the column's first, and counts them.

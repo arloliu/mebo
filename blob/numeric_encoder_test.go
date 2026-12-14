@@ -1,12 +1,18 @@
 package blob
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +20,7 @@ import (
 
 	"github.com/arloliu/mebo/errs"
 	"github.com/arloliu/mebo/format"
+	"github.com/arloliu/mebo/internal/arch"
 	"github.com/arloliu/mebo/internal/hash"
 	"github.com/arloliu/mebo/section"
 )
@@ -4077,4 +4084,182 @@ func TestNumericEncoder_SortEntriesByMetricID_MatchesReference(t *testing.T) {
 			})
 		}
 	}
+}
+
+// chimpKernelValues returns n values that take every Chimp form:
+// repeats, two-decimal steps, integer steps and full-precision steps, chosen at random.
+func chimpKernelValues(rng *rand.Rand, n int) []float64 {
+	vals := make([]float64, n)
+	cur := 100 + rng.Float64()*100
+	for i := range vals {
+		switch rng.Intn(4) {
+		case 0: // the previous value again
+		case 1:
+			cur = math.Round((cur+rng.Float64()-0.5)*100) / 100
+		case 2:
+			cur = math.Floor(cur) + float64(rng.Intn(10)+1)
+		default:
+			cur += cur * (rng.Float64()*2 - 1) * 0.005
+		}
+		vals[i] = cur
+	}
+
+	return vals
+}
+
+// chimpKernelBlobs encodes a fixed list of blobs with Chimp values and returns each by name.
+// The list: IDs and names; with and without shared timestamps
+// (a blob with them repeats some sizes, so metrics of one size share their timestamp column);
+// AddDataPoint and AddDataPoints mixed; metrics of 1 to 200 points;
+// a metric ended with too few points and retried; a rejected point; Finish called with a metric open;
+// and the blobs ExtractMetric writes from one of them.
+func chimpKernelBlobs(t *testing.T) map[string][]byte {
+	t.Helper()
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	sizes := []int{1, 2, 3, 4, 5, 9, 30, 63, 64, 65, 66, 129, 200}
+	blobs := map[string][]byte{}
+
+	// encode writes one blob: a metric per size, ID or name, its points one at a time or mixed with slices.
+	// With shared timestamps it adds metrics of sizes already written, whose timestamp columns are the same.
+	encode := func(name string, seed int64, names, mixed, shared bool) {
+		rng := rand.New(rand.NewSource(seed))
+		opts := []NumericEncoderOption{WithTimestampEncoding(format.TypeDeltaPacked), WithValueEncoding(format.TypeChimp)}
+		metrics := sizes
+		if shared {
+			opts = append(opts, WithSharedTimestamps())
+			metrics = append(slices.Clone(sizes), 9, 30, 30, 200)
+		}
+		enc, err := NewNumericEncoder(start, opts...)
+		require.NoError(t, err, name)
+		for m, n := range metrics {
+			if names {
+				require.NoError(t, enc.StartMetricName(fmt.Sprintf("metric.%d", m), n), name)
+			} else {
+				require.NoError(t, enc.StartMetricID(uint64(m)+1, n), name)
+			}
+			ts := make([]int64, n)
+			for i := range ts {
+				ts[i] = start.UnixMicro() + int64(i)*1_000_000
+			}
+			vals := chimpKernelValues(rng, n)
+			for i := 0; i < n; {
+				if k := 1 + rng.Intn(9); mixed && rng.Intn(3) == 0 {
+					k = min(k, n-i)
+					require.NoError(t, enc.AddDataPoints(ts[i:i+k], vals[i:i+k], nil), name)
+					i += k
+
+					continue
+				}
+				require.NoError(t, enc.AddDataPoint(ts[i], vals[i], ""), name)
+				i++
+			}
+			require.NoError(t, enc.EndMetric(), name)
+		}
+		data, err := enc.Finish()
+		require.NoError(t, err, name)
+		blobs[name] = data
+	}
+	encode("ids", 1, false, false, false)
+	encode("names", 2, true, false, false)
+	encode("ids, shared timestamps", 3, false, false, true)
+	encode("names, shared timestamps", 4, true, false, true)
+	encode("ids, points and slices", 5, false, true, false)
+	encode("names, points and slices, shared timestamps", 6, true, true, true)
+
+	// The calls the encoder refuses, each followed by what makes the blob valid.
+	rng := rand.New(rand.NewSource(7))
+	enc, err := NewNumericEncoder(start, WithTimestampEncoding(format.TypeDeltaPacked), WithValueEncoding(format.TypeChimp))
+	require.NoError(t, err)
+	vals := chimpKernelValues(rng, 3*70)
+	require.NoError(t, enc.StartMetricID(1, 70))
+	for i, v := range vals[:69] {
+		require.NoError(t, enc.AddDataPoint(int64(i), v, ""))
+	}
+	require.ErrorIs(t, enc.EndMetric(), errs.ErrDataPointCountMismatch, "a metric ended with too few points")
+	require.NoError(t, enc.AddDataPoint(69, vals[69], ""))
+	require.NoError(t, enc.EndMetric(), "the same metric, retried")
+	require.NoError(t, enc.StartMetricID(2, 70))
+	for i, v := range vals[70:140] {
+		require.NoError(t, enc.AddDataPoint(int64(i), v, ""))
+	}
+	require.ErrorIs(t, enc.AddDataPoint(70, vals[140], ""), errs.ErrTooManyDataPoints, "a point past the claimed count")
+	require.NoError(t, enc.EndMetric())
+	require.NoError(t, enc.StartMetricID(3, 70))
+	for i, v := range vals[140:] {
+		require.NoError(t, enc.AddDataPoint(int64(i), v, ""))
+	}
+	_, err = enc.Finish()
+	require.ErrorIs(t, err, errs.ErrMetricNotEnded, "Finish with a metric open")
+	require.NoError(t, enc.EndMetric())
+	blobs["refused calls"], err = enc.Finish()
+	require.NoError(t, err)
+
+	// ExtractMetric splits a metric into blobs of 7 points, which it writes through the encoder.
+	dec, err := NewNumericDecoder(blobs["names"])
+	require.NoError(t, err)
+	src, err := dec.Decode()
+	require.NoError(t, err)
+	out, err := src.ExtractMetric(hash.ID("metric.12"), 7)
+	require.NoError(t, err)
+	require.Len(t, out, 200/7+1)
+	for i, b := range out {
+		blobs[fmt.Sprintf("ExtractMetric, blob %d", i)] = b
+	}
+
+	for name, data := range blobs {
+		dec, err := NewNumericDecoder(data)
+		require.NoError(t, err, name)
+		b, err := dec.Decode()
+		require.NoError(t, err, name)
+		require.Equal(t, format.TypeChimp, b.ValueEncoding(), "%s: value encoding", name)
+		require.Equal(t, strings.Contains(name, "shared timestamps"), dec.header.Flag.HasSharedTimestamps(),
+			"%s: the shared timestamp table", name)
+	}
+
+	return blobs
+}
+
+// TestNumericEncoder_ChimpKernelBytes requires the blobs of chimpKernelBlobs to be the same bytes
+// with the Chimp encode kernel and without it.
+// It runs itself as a child process with GODEBUG=cpu.bmi2=off, which turns the kernel off,
+// and compares the child's digest of each blob with its own.
+// The child fails unless the CPU features it sees lack BMI2.
+// Without the kernel at start the parent skips; with MEBO_REQUIRE_CHIMP_ENCODE_KERNEL set it fails instead.
+func TestNumericEncoder_ChimpKernelBytes(t *testing.T) {
+	const prefix = "chimp-kernel-digest\t"
+	digests := map[string]string{}
+	for name, data := range chimpKernelBlobs(t) {
+		digests[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	if os.Getenv("MEBO_CHIMP_ENCODE_CHILD") != "" {
+		require.False(t, arch.X86HasBMI2(), "arch.X86HasBMI2 under GODEBUG=%s", os.Getenv("GODEBUG"))
+		for name, sum := range digests {
+			fmt.Printf("%s%s\t%s\n", prefix, name, sum)
+		}
+
+		return
+	}
+	if !arch.X86HasBMI2() {
+		if os.Getenv("MEBO_REQUIRE_CHIMP_ENCODE_KERNEL") != "" {
+			t.Fatal("MEBO_REQUIRE_CHIMP_ENCODE_KERNEL is set, and the process started without the Chimp encode kernel")
+		}
+		t.Skip("the CPU lacks BMI1 or BMI2, or GODEBUG masks one: no Chimp encode kernel to compare")
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNumericEncoder_ChimpKernelBytes$", "-test.count=1")
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "GODEBUG=") || strings.HasPrefix(kv, "MEBO_REQUIRE_CHIMP_ENCODE_KERNEL=")
+	})
+	cmd.Env = append(cmd.Env, "MEBO_CHIMP_ENCODE_CHILD=1", "GODEBUG=cpu.bmi2=off")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "child process with GODEBUG=cpu.bmi2=off:\n%s", out)
+	child := map[string]string{}
+	for sc := bufio.NewScanner(bytes.NewReader(out)); sc.Scan(); {
+		if line, ok := strings.CutPrefix(sc.Text(), prefix); ok {
+			name, sum, _ := strings.Cut(line, "\t")
+			child[name] = sum
+		}
+	}
+	require.Equal(t, digests, child, "digests with the kernel, and from the child without it")
+	t.Logf("%d blobs, the same bytes with the Chimp encode kernel and without it", len(digests))
 }

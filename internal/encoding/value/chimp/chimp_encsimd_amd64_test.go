@@ -327,7 +327,9 @@ func TestChimpEncode_Reserve(t *testing.T) {
 // It also requires the calls of it that WriteSlice makes:
 // none for a column of 1, 2 or 3 values, whose run after the first value is shorter than chimpEncodeMinValues,
 // and one for a column of 4 or 200.
-// With the gate cleared WriteSlice never calls it.
+// And those that Write makes, after a column's first value and 2, 3, 63, 64, 65 and 129 more calls of Write, then Bytes:
+// the values wait in a buffer of 64, which is encoded in one run when it fills and at Bytes.
+// With the gate cleared neither method calls it.
 // With MEBO_REQUIRE_CHIMP_ENCODE_KERNEL set it fails, and does not skip, when the process started without the kernel.
 func TestChimpEncode_Dispatch(t *testing.T) {
 	chimpEncodeCheckRequired(t)
@@ -335,22 +337,40 @@ func TestChimpEncode_Dispatch(t *testing.T) {
 	require.Equal(t, chimpEncodeKernelAtStart, chimpEncodeKernelOn, "the gate now: a test left it cleared")
 	t.Logf("chimp encode kernel at start: %v", chimpEncodeKernelAtStart)
 
-	calls := func(n int) int {
+	sliceCalls := func(n int) int {
 		e := NewNumericChimpEncoder()
 		defer e.Finish()
 		e.WriteSlice(generateChimpMixColumn(80, n, int64(n)))
 
 		return e.kernelCalls
 	}
-	counts := []int{1, 2, 3, 4, 200}
+	writeCalls := func(n int) int {
+		e := NewNumericChimpEncoder()
+		defer e.Finish()
+		for _, v := range generateChimpMixColumn(80, 1+n, int64(n)) {
+			e.Write(v)
+		}
+		e.Bytes()
+
+		return e.kernelCalls
+	}
+	sliceCounts := []int{1, 2, 3, 4, 200}
+	writeCounts := []int{2, 3, 63, 64, 65, 129}
 	if chimpEncodeKernelAtStart {
 		for i, want := range []int{0, 0, 0, 1, 1} {
-			require.Equal(t, want, calls(counts[i]), "kernel calls after a WriteSlice of %d values", counts[i])
+			require.Equal(t, want, sliceCalls(sliceCounts[i]), "kernel calls after a WriteSlice of %d values", sliceCounts[i])
+		}
+		for i, want := range []int{0, 1, 1, 1, 1, 2} {
+			require.Equal(t, want, writeCalls(writeCounts[i]),
+				"kernel calls after a column's first value, %d calls of Write and Bytes", writeCounts[i])
 		}
 	}
 	chimpEncodeClearGate(t)
-	for _, n := range counts {
-		require.Zero(t, calls(n), "kernel calls after a WriteSlice of %d values with the gate cleared", n)
+	for _, n := range sliceCounts {
+		require.Zero(t, sliceCalls(n), "kernel calls after a WriteSlice of %d values with the gate cleared", n)
+	}
+	for _, n := range writeCounts {
+		require.Zero(t, writeCalls(n), "kernel calls after %d calls of Write and Bytes with the gate cleared", n)
 	}
 }
 
@@ -590,8 +610,8 @@ func TestChimpEncode_State(t *testing.T) {
 // TestChimpEncode_FirstValue requires a column's first value to be written as its 64 raw bits:
 // for signed zeros, the infinities and two NaN payloads, through Write and through WriteSlice,
 // on a new encoder, after Bytes and Reset, and after Reset alone.
-// Read from the fields straight after the call: the buffer grew by those 8 bytes, firstValue is false,
-// and the whole state equals the reference's.
+// Read from the fields straight after the call: no value waits in the pending buffer,
+// the buffer grew by those 8 bytes, firstValue is false, and the whole state equals the reference's.
 func TestChimpEncode_FirstValue(t *testing.T) {
 	chimpEncodeCheckRequired(t)
 	specials := []float64{
@@ -616,6 +636,7 @@ func TestChimpEncode_FirstValue(t *testing.T) {
 				prepare(got)
 				start := len(got.buf.B)
 				w(got, v)
+				require.Zero(t, got.npending, "%s: values waiting", name)
 				require.Len(t, got.buf.B, start+8, "%s: the buffer grows by 8 bytes", name)
 				require.Equal(t, math.Float64bits(v), binary.BigEndian.Uint64(got.buf.B[start:]), "%s: raw bits", name)
 				require.False(t, got.firstValue, name)
@@ -624,6 +645,178 @@ func TestChimpEncode_FirstValue(t *testing.T) {
 				got.Finish()
 			}
 		}
+	}
+}
+
+// chimpEncodeOp is one call of an encoder's method, returning the call's result where it has one.
+type chimpEncodeOp struct {
+	name string
+	call func(e *NumericChimpEncoder) any
+}
+
+// chimpEncodeResult is what a call returned, or the panic it raised.
+type chimpEncodeResult struct {
+	value any
+	panic string
+}
+
+// chimpEncodeTry makes op's call on e and returns its result, or the panic it raised.
+func chimpEncodeTry(e *NumericChimpEncoder, op chimpEncodeOp) (r chimpEncodeResult) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.panic = fmt.Sprint(p)
+		}
+	}()
+	r.value = op.call(e)
+
+	return r
+}
+
+// chimpEncodeRunOps makes the calls of ops on a new encoder and on the reference,
+// a new encoder of its own called with the gate cleared,
+// and after every call requires the result, panic or not, and Len to equal the reference's;
+// and the whole state when no value waits, or after Finish that both buffers are nil.
+// It returns the number of values waiting in the encoder after each call.
+func chimpEncodeRunOps(t *testing.T, name string, ops []chimpEncodeOp) []int {
+	t.Helper()
+	ref, got := NewNumericChimpEncoder(), NewNumericChimpEncoder()
+	defer ref.Finish()
+	defer got.Finish()
+	waiting := make([]int, len(ops))
+	for i, op := range ops {
+		var want chimpEncodeResult
+		chimpEncodeWithoutKernel(func() { want = chimpEncodeTry(ref, op) })
+		have := chimpEncodeTry(got, op)
+		where := fmt.Sprintf("%s, call %d (%s)", name, i, op.name)
+		require.Equal(t, want, have, "%s: result", where)
+		require.Equal(t, ref.Len(), got.Len(), "%s: Len", where)
+		require.Equal(t, ref.buf == nil, got.buf == nil, "%s: buffer released", where)
+		if got.buf != nil && got.npending == 0 {
+			require.Equal(t, chimpEncodeStateOf(ref), chimpEncodeStateOf(got), "%s: state", where)
+		}
+		waiting[i] = got.npending
+	}
+
+	return waiting
+}
+
+// TestChimpEncode_Pending requires values written with Write, which wait in a buffer with the encode kernel,
+// to give every method the reference's result: Len after 1 to 130 calls, and again after Size and after Bytes;
+// Size while waiting values fill several words; Bytes twice; Reset without Bytes and a column after it;
+// Write and WriteSlice mixed, with nil and empty slices between;
+// Bytes then Write or WriteSlice, on an empty and on a filled buffer;
+// with 0 to 3 values waiting, Finish twice, Finish and Reset,
+// and after Finish each of Write, WriteSlice of one value, of nil and of an empty slice, Bytes and Size, panic or not.
+// A nil or empty WriteSlice with values waiting leaves none waiting.
+// Each of Bytes, Size, Reset and WriteSlice is the first call to meet waiting values in some case.
+func TestChimpEncode_Pending(t *testing.T) {
+	chimpEncodeCheckRequired(t)
+	var src []float64
+	for i := range 40 {
+		src = append(src, generateChimpMixColumn((i*20)%100, 50, int64(i))...)
+	}
+	next := 0
+	take := func(n int) []float64 {
+		vs := src[next : next+n]
+		next += n
+
+		return vs
+	}
+	writes := func(vs []float64) []chimpEncodeOp {
+		ops := make([]chimpEncodeOp, len(vs))
+		for i, v := range vs {
+			ops[i] = chimpEncodeOp{"Write", func(e *NumericChimpEncoder) any { e.Write(v); return nil }}
+		}
+
+		return ops
+	}
+	slice := func(vs []float64) chimpEncodeOp {
+		name := fmt.Sprintf("WriteSlice of %d values", len(vs))
+		if vs == nil {
+			name = "WriteSlice of nil"
+		}
+
+		return chimpEncodeOp{name, func(e *NumericChimpEncoder) any { e.WriteSlice(vs); return nil }}
+	}
+	length := chimpEncodeOp{"Len", func(e *NumericChimpEncoder) any { return e.Len() }}
+	size := chimpEncodeOp{"Size", func(e *NumericChimpEncoder) any { return e.Size() }}
+	bytesOp := chimpEncodeOp{"Bytes", func(e *NumericChimpEncoder) any { return slices.Clone(e.Bytes()) }}
+	reset := chimpEncodeOp{"Reset", func(e *NumericChimpEncoder) any { e.Reset(); return nil }}
+	finish := chimpEncodeOp{"Finish", func(e *NumericChimpEncoder) any { e.Finish(); return nil }}
+	seq := func(parts ...any) []chimpEncodeOp {
+		var ops []chimpEncodeOp
+		for _, p := range parts {
+			switch p := p.(type) {
+			case chimpEncodeOp:
+				ops = append(ops, p)
+			case []chimpEncodeOp:
+				ops = append(ops, p...)
+			default:
+				t.Fatalf("seq: %T", p)
+			}
+		}
+
+		return ops
+	}
+
+	most := 0
+	run := func(name string, ops []chimpEncodeOp) []int {
+		waiting := chimpEncodeRunOps(t, name, ops)
+		most = max(most, slices.Max(waiting))
+
+		return waiting
+	}
+	for _, n := range []int{1, 2, 3, 4, 63, 64, 65, 66, 128, 129, 130} {
+		run(fmt.Sprintf("%d calls of Write", n), seq(writes(take(n)), length, size, length, bytesOp, length))
+	}
+	// Full-precision values take 60 bits or more each, so ten waiting values fill several words.
+	run("Size with waiting values that fill several words", seq(writes(generateChimpMixColumn(80, 11, 99)), size, length, bytesOp))
+	run("Bytes twice", seq(writes(take(20)), bytesOp, bytesOp, length))
+	run("Reset without Bytes", seq(writes(take(20)), reset, length, writes(take(10)), bytesOp, size))
+	run("Write and WriteSlice mixed", seq(
+		writes(take(5)), slice(nil), writes(take(3)), slice([]float64{}), slice(take(6)), writes(take(4)), slice(nil),
+		writes(take(70)), slice(take(2)), writes(take(1)), slice(take(40)), bytesOp, length))
+	// A nil or empty WriteSlice encodes the waiting values too:
+	// straight after it none wait, and the whole state equals the reference's.
+	for _, empty := range []chimpEncodeOp{slice(nil), slice([]float64{})} {
+		for _, k := range []int{1, 4, 63} {
+			prefix := writes(take(chimpEncodeDirectValues + k))
+			name := fmt.Sprintf("%s with %d values waiting", empty.name, k)
+			waiting := run(name, seq(prefix, empty, length, writes(take(3)), empty, bytesOp))
+			if chimpEncodeKernelAtStart {
+				require.Equal(t, k, waiting[len(prefix)-1], "%s: values waiting before it", name)
+				require.Zero(t, waiting[len(prefix)], "%s: values waiting after it", name)
+				require.Equal(t, 3, waiting[len(prefix)+4], "%s, the second time: values waiting before it", name)
+				require.Zero(t, waiting[len(prefix)+5], "%s, the second time: values waiting after it", name)
+			}
+		}
+	}
+	run("Bytes then Write, empty", seq(bytesOp, writes(take(5)), bytesOp))
+	run("Bytes then WriteSlice, empty", seq(bytesOp, slice(take(5)), bytesOp))
+	run("Bytes then Write, filled", seq(writes(take(10)), bytesOp, writes(take(5)), bytesOp))
+	run("Bytes then WriteSlice, filled", seq(writes(take(10)), bytesOp, slice(take(5)), bytesOp))
+
+	afterFinish := []chimpEncodeOp{
+		writes(take(1))[0], slice(take(1)), slice(nil), slice([]float64{}), bytesOp, size,
+	}
+	for k := range 4 {
+		prefix := writes(take(chimpEncodeDirectValues + k))
+		cases := map[string][]chimpEncodeOp{
+			"Finish, Finish, Len": seq(prefix, finish, finish, length),
+			"Finish, Reset, Len":  seq(prefix, finish, reset, length),
+		}
+		for _, op := range afterFinish {
+			cases["Finish, "+op.name] = seq(prefix, finish, op)
+		}
+		for cname, ops := range cases {
+			waiting := run(fmt.Sprintf("%d values waiting: %s", k, cname), ops)
+			if chimpEncodeKernelAtStart {
+				require.Equal(t, k, waiting[len(prefix)-1], "%d values waiting: %s: values waiting before Finish", k, cname)
+			}
+		}
+	}
+	if chimpEncodeKernelAtStart {
+		require.Positive(t, most, "no value ever waited")
 	}
 }
 
@@ -655,40 +848,62 @@ func chimpEncodeFuzzValues(in []byte, prev uint64, limit int) ([]float64, []byte
 	return values, in, prev
 }
 
-// FuzzChimpEncodeKernel turns bytes into a sequence of calls of WriteSlice, Len, Size, Bytes and Reset,
+// FuzzChimpEncodeKernel turns bytes into a sequence of calls of WriteSlice, Write, Len, Size, Bytes and Reset,
 // with the values and the split points taken from the bytes,
-// and after every call requires the call's result where it has one, Len and the whole state to equal the reference's:
-// an encoder that makes the same calls with the gate cleared.
+// and after every call requires the call's result where it has one and Len to equal the reference's,
+// and the whole state too when no value waits in the pending buffer:
+// the reference is an encoder that makes the same calls with the gate cleared.
+// One step of Write writes up to 40 values, a call each, so two steps can fill the buffer of 64.
 func FuzzChimpEncodeKernel(f *testing.F) {
 	rng := rand.New(rand.NewSource(0xc41d))
+	// chunk appends a step of WriteSlice (method 0) or of Write (method 5) for values.
+	chunk := func(seed []byte, method int, values []float64) []byte {
+		seed = append(seed, byte(6*(len(values)-1)+method))
+		for _, v := range values {
+			seed = binary.LittleEndian.AppendUint64(append(seed, 2), math.Float64bits(v))
+		}
+
+		return seed
+	}
 	for _, col := range [][]float64{
 		generateChimpMixColumn(0, 30, 1), generateChimpMixColumn(80, 40, 2), chimpMaxSpillValues(20), chimpBucketSwitchValues(20),
 	} {
 		seed := make([]byte, 0, 16*len(col))
 		for off := 0; off < len(col); {
 			n := min(1+rng.Intn(12), len(col)-off)
-			seed = append(seed, byte(5*(n-1)))
-			for _, v := range col[off : off+n] {
-				seed = binary.LittleEndian.AppendUint64(append(seed, 2), math.Float64bits(v))
-			}
+			seed = chunk(seed, 5*rng.Intn(2), col[off:off+n])
 			off += n
 			seed = append(seed, byte(rng.Intn(5)))
 		}
 		f.Add(seed)
 	}
+	long := generateChimpMixColumn(80, 150, 3)
+	seed := chunk(nil, 0, long[:1])
+	for off := 1; off < len(long); off += 40 {
+		seed = chunk(seed, 5, long[off:min(off+40, len(long))])
+	}
+	f.Add(append(seed, 3))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		ref, got := NewNumericChimpEncoder(), NewNumericChimpEncoder()
 		defer ref.Finish()
 		defer got.Finish()
 		var prev uint64
+		check := func(step int, op byte, want, have any) {
+			t.Helper()
+			require.Equal(t, want, have, "step %d, call %d: result", step, op%6)
+			require.Equal(t, ref.Len(), got.Len(), "step %d, call %d: Len", step, op%6)
+			if got.npending == 0 {
+				require.Equal(t, chimpEncodeStateOf(ref), chimpEncodeStateOf(got), "step %d, call %d: state", step, op%6)
+			}
+		}
 		for step := 0; len(in) > 0; step++ {
 			op := in[0]
 			in = in[1:]
 			var want, have any
-			switch op % 5 {
+			switch op % 6 {
 			case 0:
 				var values []float64
-				values, in, prev = chimpEncodeFuzzValues(in, prev, 1+int(op/5)%40)
+				values, in, prev = chimpEncodeFuzzValues(in, prev, 1+int(op/6)%40)
 				got.WriteSlice(values)
 				chimpEncodeWithoutKernel(func() { ref.WriteSlice(values) })
 			case 1:
@@ -699,13 +914,19 @@ func FuzzChimpEncodeKernel(f *testing.F) {
 			case 3:
 				chimpEncodeWithoutKernel(func() { want = slices.Clone(ref.Bytes()) })
 				have = slices.Clone(got.Bytes())
-			default:
+			case 4:
 				got.Reset()
 				chimpEncodeWithoutKernel(ref.Reset)
+			default:
+				var values []float64
+				values, in, prev = chimpEncodeFuzzValues(in, prev, 1+int(op/6)%40)
+				for _, v := range values {
+					got.Write(v)
+					chimpEncodeWithoutKernel(func() { ref.Write(v) })
+					check(step, op, nil, nil)
+				}
 			}
-			require.Equal(t, want, have, "step %d, call %d: result", step, op%5)
-			require.Equal(t, ref.Len(), got.Len(), "step %d, call %d: Len", step, op%5)
-			require.Equal(t, chimpEncodeStateOf(ref), chimpEncodeStateOf(got), "step %d, call %d: state", step, op%5)
+			check(step, op, want, have)
 		}
 	})
 }
