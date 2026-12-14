@@ -102,6 +102,9 @@ type NumericChimpEncoder struct {
 	// They are counted in npending until chimpEncodeDrain encodes them, and in count after.
 	pending  [64]float64
 	npending int
+	// pendingLimit is len(pending) once writeSlow has armed Write's inlined path for the column, and 0 until then:
+	// Write stores a value itself only while npending is below it.
+	pendingLimit int
 }
 
 var _ encoding.ColumnarEncoder[float64] = (*NumericChimpEncoder)(nil)
@@ -124,21 +127,39 @@ func NewNumericChimpEncoder() *NumericChimpEncoder {
 // Write encodes a single float64 value using Chimp compression.
 //
 // With the encode kernel, a value after a column's first is kept in a buffer of 64,
-// and the buffer is encoded in one run when it fills or when Bytes, Size, Reset or WriteSlice is called.
+// and the buffer is encoded in one run when a value arrives with it full,
+// or when Bytes, Size, Reset or WriteSlice is called.
+// Write stores a value itself once writeSlow has armed pendingLimit for the column,
+// and leaves everything else to writeSlow, so that it is small enough to be inlined.
 //
 // Parameters:
 //   - val: The float64 value to encode
 func (e *NumericChimpEncoder) Write(val float64) {
+	if e.npending >= e.pendingLimit {
+		e.writeSlow(val)
+
+		return
+	}
+	e.pending[e.npending] = val
+	e.npending++
+}
+
+// writeSlow is Write for a value its inlined path does not store.
+// With the encode kernel's gate true and the column's first value written,
+// it encodes a full buffer, arms pendingLimit and stores the value;
+// otherwise it encodes the value at once, and arms pendingLimit after a column's first value with the gate true.
+func (e *NumericChimpEncoder) writeSlow(val float64) {
 	if e.buf == nil {
 		panic("encoder already finished - cannot write values after Finish()")
 	}
 
 	if chimpEncodeKernelOn && e.count >= chimpEncodeDirectValues {
-		e.pending[e.npending] = val
-		e.npending++
 		if e.npending == len(e.pending) {
 			e.chimpEncodeDrain()
 		}
+		e.pendingLimit = len(e.pending)
+		e.pending[e.npending] = val
+		e.npending++
 
 		return
 	}
@@ -153,6 +174,10 @@ func (e *NumericChimpEncoder) Write(val float64) {
 		e.firstValue = false
 		e.prevValue = valBits
 		e.appendBits(valBits, 64)
+		// The column's next value is buffered by Write's inlined path.
+		if chimpEncodeKernelOn && e.count >= chimpEncodeDirectValues {
+			e.pendingLimit = len(e.pending)
+		}
 
 		return
 	}
@@ -258,6 +283,7 @@ func (e *NumericChimpEncoder) Reset() {
 	e.prevValue = 0
 	e.storedLeadingZeros = 65
 	e.firstValue = true
+	e.pendingLimit = 0
 }
 
 // Finish finalizes the encoding process and returns the buffer to the pool.
@@ -267,6 +293,7 @@ func (e *NumericChimpEncoder) Finish() {
 	// Values still waiting are dropped with the buffer, and stay counted, as encoded ones are.
 	e.count += e.npending
 	e.npending = 0
+	e.pendingLimit = 0
 	if e.buf == nil {
 		return
 	}

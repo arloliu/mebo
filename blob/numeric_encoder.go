@@ -73,6 +73,9 @@ type NumericEncoder struct {
 	valEncoder encoding.ColumnarEncoder[float64]
 	tsEncoder  encoding.ColumnarEncoder[int64]
 	tagEncoder encoding.ColumnarEncoder[string]
+	// chimpEnc is valEncoder when the values are Chimp, and nil otherwise:
+	// AddDataPoint calls its Write by type, which lets the compiler inline it.
+	chimpEnc *ienc.NumericChimpEncoder
 
 	curMetricID uint64 // current metric ID being encoded
 	claimed     int    // number of data points claimed for the current metric
@@ -237,7 +240,8 @@ func NewNumericEncoder(blobTS time.Time, opts ...NumericEncoderOption) (*Numeric
 	case format.TypeGorilla:
 		encoder.valEncoder = ienc.NewNumericGorillaEncoder()
 	case format.TypeChimp:
-		encoder.valEncoder = ienc.NewNumericChimpEncoder()
+		encoder.chimpEnc = ienc.NewNumericChimpEncoder()
+		encoder.valEncoder = encoder.chimpEnc
 	case format.TypeALP:
 		encoder.valEncoder = ienc.NewNumericALPEncoder(encoder.engine)
 	case format.TypeALPRLE:
@@ -1264,7 +1268,11 @@ func (e *NumericEncoder) AddDataPoint(timestamp int64, value float64, tag string
 	}
 
 	e.tsEncoder.Write(timestamp)
-	e.valEncoder.Write(value)
+	if e.chimpEnc != nil {
+		e.chimpEnc.Write(value)
+	} else {
+		e.valEncoder.Write(value)
+	}
 	// Only encode tags if tag support is enabled
 	if e.hasTag {
 		e.tagEncoder.Write(tag)

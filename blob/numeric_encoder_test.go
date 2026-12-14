@@ -4263,3 +4263,19 @@ func TestNumericEncoder_ChimpKernelBytes(t *testing.T) {
 	require.Equal(t, digests, child, "digests with the kernel, and from the child without it")
 	t.Logf("%d blobs, the same bytes with the Chimp encode kernel and without it", len(digests))
 }
+
+// TestNumericEncoder_ChimpDirect requires, for each value encoding,
+// that the encoder holds its value encoder by type exactly when the values are Chimp,
+// and that it is then the object valEncoder holds, so that every method sees the same encoder.
+func TestNumericEncoder_ChimpDirect(t *testing.T) {
+	for _, enc := range []format.EncodingType{format.TypeRaw, format.TypeGorilla, format.TypeChimp, format.TypeALP, format.TypeALPRLE} {
+		e, err := NewNumericEncoder(time.Now(), WithValueEncoding(enc))
+		require.NoError(t, err, enc.String())
+		if enc != format.TypeChimp {
+			require.Nil(t, e.chimpEnc, "%s: the Chimp encoder by type", enc)
+			continue
+		}
+		require.NotNil(t, e.chimpEnc, "%s: the Chimp encoder by type", enc)
+		require.Same(t, e.chimpEnc, e.valEncoder, "%s: the Chimp encoder by type and valEncoder", enc)
+	}
+}
