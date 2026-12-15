@@ -471,21 +471,16 @@ func TestBlobSetBuffer_MaxThreshold(t *testing.T) {
 }
 
 func TestDefaultPools_Independence(t *testing.T) {
-	// Get blob buffer
-	blobBuf := GetBlobBuffer()
-	blobCap := cap(blobBuf.B)
+	// Use each pool's New, not Get: Get may return a buffer another test grew
+	// and put back (the blob pool keeps up to 1 MiB, the blob set default).
+	blobBuf, ok := blobDefaultPool.pool.New().(*ByteBuffer)
+	require.True(t, ok)
+	blobSetBuf, ok := blobSetDefaultPool.pool.New().(*ByteBuffer)
+	require.True(t, ok)
 
-	// Get blob set buffer
-	blobSetBuf := GetBlobSetBuffer()
-	blobSetCap := cap(blobSetBuf.B)
-
-	// They should have different capacities (16KB vs 1MB defaults)
-	assert.NotEqual(t, blobCap, blobSetCap, "blob and blob set buffers should have different default sizes")
-	assert.GreaterOrEqual(t, blobCap, BlobBufferDefaultSize, "blob buffer should be >= 16KB")
-	assert.GreaterOrEqual(t, blobSetCap, BlobSetBufferDefaultSize, "blob set buffer should be >= 1MB")
-
-	PutBlobBuffer(blobBuf)
-	PutBlobSetBuffer(blobSetBuf)
+	assert.NotSame(t, blobDefaultPool, blobSetDefaultPool, "blob and blob set pools should be separate")
+	assert.Equal(t, BlobBufferDefaultSize, cap(blobBuf.B), "blob buffer default should be 16KiB")
+	assert.Equal(t, BlobSetBufferDefaultSize, cap(blobSetBuf.B), "blob set buffer default should be 1MiB")
 }
 
 // =============================================================================

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/arloliu/mebo/tests/measure/jsonstream"
@@ -305,8 +307,8 @@ func Example_collectByMetric() {
 		log.Fatal(err)
 	}
 
-	for name, values := range metricValues {
-		fmt.Printf("%s: %v\n", name, values)
+	for _, name := range slices.Sorted(maps.Keys(metricValues)) {
+		fmt.Printf("%s: %v\n", name, metricValues[name])
 	}
 
 	// Output:
