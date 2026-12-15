@@ -134,7 +134,7 @@ func main() {
 	}
 
 	if *verbose {
-		fmt.Println("Measurements complete!\n")
+		fmt.Print("Measurements complete!\n\n")
 	}
 	fmt.Println()
 
@@ -144,7 +144,7 @@ func main() {
 	}
 	analysis := Analyze(results)
 	if *verbose {
-		fmt.Println("Analysis complete!\n")
+		fmt.Print("Analysis complete!\n\n")
 	}
 
 	// Print results
