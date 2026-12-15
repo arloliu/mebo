@@ -35,7 +35,7 @@ func (c S2Compressor) Compress(data []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return s2.Encode(nil, data), nil
+	return s2.Encode(nil, data), nil //nolint:staticcheck // S2 is part of mebo's wire format; minlz is a different format
 }
 
 // Decompress decompresses the input data using S2 decompression.
