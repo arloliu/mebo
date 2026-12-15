@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.3] - 2026-12-15
+
 Dependency upgrades, with no change to the API or the encoded format.
 
 ### Dependencies
@@ -1373,7 +1375,8 @@ Packages under `internal/` are not covered by stability guarantees.
 ### License
 Apache License 2.0
 
-[Unreleased]: https://github.com/arloliu/mebo/compare/v1.16.2...HEAD
+[Unreleased]: https://github.com/arloliu/mebo/compare/v1.16.3...HEAD
+[1.16.3]: https://github.com/arloliu/mebo/compare/v1.16.2...v1.16.3
 [1.16.2]: https://github.com/arloliu/mebo/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/arloliu/mebo/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/arloliu/mebo/compare/v1.15.0...v1.16.0
