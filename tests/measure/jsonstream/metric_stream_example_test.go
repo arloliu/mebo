@@ -124,6 +124,7 @@ func Example_aggregateStatistics() {
 	}
 
 	stats := make(map[string]*Stats)
+	var names []string // first-seen order, so the output does not follow map order
 
 	metadata, err := jsonstream.StreamMetrics(reader, config, func(metricName string, raw json.RawMessage) error {
 		var value DataPoint
@@ -133,6 +134,7 @@ func Example_aggregateStatistics() {
 
 		if stats[metricName] == nil {
 			stats[metricName] = &Stats{Min: math.MaxFloat64}
+			names = append(names, metricName)
 		}
 
 		s := stats[metricName]
@@ -153,7 +155,8 @@ func Example_aggregateStatistics() {
 
 	fmt.Printf("ToolID: %s\n\n", metadata["ToolID"])
 
-	for name, s := range stats {
+	for _, name := range names {
+		s := stats[name]
 		avg := s.Sum / float64(s.Count)
 		fmt.Printf("%s:\n", name)
 		fmt.Printf("  Count: %d\n", s.Count)
