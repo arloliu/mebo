@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Dependency upgrades, with no change to the API or the encoded format.
+
+### Dependencies
+
+- **`github.com/pierrec/lz4/v4` v4.1.27 → v4.1.35.**
+  Upstream retracted v4.1.23 through v4.1.29,
+  because `Reader.WriteTo` drops data after a partial `Read` (pierrec/lz4#251).
+  Mebo uses only the block API, `CompressBlock` and `UncompressBlock`, so it was not affected,
+  but it no longer depends on a retracted version.
+- **`github.com/klauspost/compress` v1.19.0 → v1.21.0.**
+  It brings upstream fixes to the Zstd decoder.
+  Zstd and S2 output may differ in its bytes from earlier versions;
+  payloads written by earlier versions decode as before.
+  v1.21.0 deprecates S2 in favour of `github.com/minio/minlz`, a different format.
+  S2 is one of mebo's compression types, so mebo keeps it.
+- **`github.com/stretchr/testify` v1.11.1 → v1.12.1**, used by tests only.
+- `golang.org/x/sys` stays at v0.47.0: v0.48.0 and later require Go 1.26,
+  and mebo still supports Go 1.25.
+
 ## [1.16.2] - 2026-12-15
 
 Faster Chimp materialization on a CPU with AVX2,
