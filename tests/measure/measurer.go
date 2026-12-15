@@ -90,7 +90,7 @@ func MeasureDeltaGorilla(data TestData, numPoints int) (MeasurementResult, error
 	compressionRatio := float64(rawResult.BlobSize) / float64(blobSize)
 
 	// Create numeric blob from the encoded data for regression analysis
-	numericBlob, err := createNumericBlobFromEncodedData(blobData, sliced)
+	numericBlob, err := createNumericBlobFromEncodedData(blobData)
 	if err != nil {
 		// If numeric blob creation fails, continue without it
 		// The regression analysis will fall back to direct analysis
@@ -110,17 +110,13 @@ func MeasureDeltaGorilla(data TestData, numPoints int) (MeasurementResult, error
 }
 
 // createNumericBlobFromEncodedData creates a numeric blob from encoded blob data.
-func createNumericBlobFromEncodedData(blobData []byte, data TestData) (blob.NumericBlob, error) {
-	// Create a numeric decoder from the encoded data
-	_, err := blob.NewNumericDecoder(blobData)
+func createNumericBlobFromEncodedData(blobData []byte) (blob.NumericBlob, error) {
+	decoder, err := blob.NewNumericDecoder(blobData)
 	if err != nil {
 		return blob.NumericBlob{}, err
 	}
 
-	// Convert decoder to numeric blob
-	// This is a simplified approach - in practice, we'd need to properly
-	// reconstruct the numeric blob from the decoder
-	return blob.NumericBlob{}, nil
+	return decoder.Decode()
 }
 
 // MeasureRawBaseline measures blob size using Raw+Raw encoding (no compression).
